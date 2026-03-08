@@ -13,7 +13,302 @@ if (defined('WHMCS_MAIL') && WHMCS_MAIL) {
 class PaymentHoodHandler
 {
     const PAYMENTHOOD_GATEWAY = 'paymenthood';
-    
+
+    private static function toMoney($value): float
+    {
+        if ($value === null) {
+            return 0.0;
+        }
+        if (is_string($value)) {
+            $value = trim($value);
+        }
+        return (float) $value;
+    }
+
+    /**
+     * Extract total fee (appFee + providerFee) from PaymentHood feeBreakdown.
+     * Treats null/missing values as 0. Returns 0.0 if feeBreakdown is absent.
+     *
+     * @param array|null $paymentData Full payment response from PaymentHood API
+     * @return float Total fee (appFee + providerFee)
+     */
+    public static function extractTotalFee($paymentData): float
+    {
+        if (!is_array($paymentData)) {
+            return 0.0;
+        }
+
+        $feeBreakdown = $paymentData['feeBreakdown'] ?? null;
+        if (!is_array($feeBreakdown)) {
+            return 0.0;
+        }
+
+        $appFee = self::toMoney($feeBreakdown['appFee'] ?? null);
+        $providerFee = self::toMoney($feeBreakdown['providerFee'] ?? null);
+
+        $totalFee = $appFee + $providerFee;
+
+        // Sanity: fee should not be negative
+        return $totalFee >= 0 ? round($totalFee, 2) : 0.0;
+    }
+
+    private static function getInvoiceCurrencyCode(int $invoiceId): ?string
+    {
+        if ($invoiceId <= 0) {
+            return null;
+        }
+
+        try {
+            $currencyCode = Capsule::table('tblinvoices as i')
+                ->join('tblcurrencies as c', 'c.id', '=', 'i.currency')
+                ->where('i.id', $invoiceId)
+                ->value('c.code');
+
+            $currencyCode = is_string($currencyCode) ? trim($currencyCode) : '';
+            return $currencyCode !== '' ? $currencyCode : null;
+        } catch (\Throwable $e) {
+            return null;
+        }
+    }
+
+    /**
+     * Build a best-effort PaymentHood customerOrder payload using WHMCS data.
+     * Skips fields when WHMCS doesn't have the data.
+     */
+    private static function buildCustomerOrderPayload(
+        int $clientId,
+        int $invoiceId,
+        ?string $currency,
+        $amount,
+        array $params = []
+    ): array {
+        $customerOrder = [];
+
+        $currency = is_string($currency) ? trim($currency) : '';
+        if ($currency === '' && $invoiceId > 0) {
+            $currency = self::getInvoiceCurrencyCode($invoiceId) ?? '';
+        }
+
+        // Customer info (prefer WHMCS gateway params; fall back to DB)
+        $client = $params['clientdetails'] ?? [];
+        if (!is_array($client) || empty($client)) {
+            try {
+                $row = Capsule::table('tblclients')->where('id', $clientId)->first();
+                if ($row) {
+                    $client = [
+                        'userid' => $row->id ?? $clientId,
+                        'firstname' => $row->firstname ?? null,
+                        'lastname' => $row->lastname ?? null,
+                        'email' => $row->email ?? null,
+                        'phonenumber' => $row->phonenumber ?? null,
+                        'address1' => $row->address1 ?? null,
+                        'address2' => $row->address2 ?? null,
+                        'postcode' => $row->postcode ?? null,
+                        'city' => $row->city ?? null,
+                        'state' => $row->state ?? null,
+                        'country' => $row->country ?? null,
+                        'datecreated' => $row->datecreated ?? null,
+                    ];
+                }
+            } catch (\Throwable $e) {
+                // ignore
+            }
+        }
+
+        $customer = [];
+        if ($clientId > 0) {
+            $customer['customerId'] = (string) $clientId;
+        }
+
+        $accountCreated = $client['datecreated'] ?? $client['dateCreated'] ?? null;
+        if (is_string($accountCreated) && trim($accountCreated) !== '') {
+            $customer['accountCreatedTime'] = trim($accountCreated);
+        }
+
+        $firstName = $client['firstname'] ?? $client['firstName'] ?? null;
+        $lastName = $client['lastname'] ?? $client['lastName'] ?? null;
+        if (is_string($firstName) && trim($firstName) !== '') {
+            $customer['firstName'] = trim($firstName);
+        }
+        if (is_string($lastName) && trim($lastName) !== '') {
+            $customer['lastName'] = trim($lastName);
+        }
+
+        $email = $client['email'] ?? null;
+        if (is_string($email) && trim($email) !== '') {
+            $customer['email'] = trim($email);
+        }
+
+        $phone = $client['phonenumber'] ?? $client['phoneNumber'] ?? null;
+        if (is_string($phone) && trim($phone) !== '') {
+            $customer['phoneNumber'] = trim($phone);
+        }
+
+        // Address
+        $address = [];
+        $a1 = $client['address1'] ?? $client['streetAddressLine1'] ?? null;
+        $a2 = $client['address2'] ?? $client['streetAddressLine2'] ?? null;
+        $zip = $client['postcode'] ?? $client['zipCode'] ?? null;
+        $city = $client['city'] ?? null;
+        $state = $client['state'] ?? null;
+        $countryCode = $client['country'] ?? $client['countryCode'] ?? null;
+
+        if (is_string($a1) && trim($a1) !== '') {
+            $address['streetAddressLine1'] = trim($a1);
+        }
+        if (is_string($a2) && trim($a2) !== '') {
+            $address['streetAddressLine2'] = trim($a2);
+        }
+        if (is_string($zip) && trim($zip) !== '') {
+            $address['zipCode'] = trim($zip);
+        }
+        if (is_string($city) && trim($city) !== '') {
+            $address['city'] = trim($city);
+        }
+        if (is_string($state) && trim($state) !== '') {
+            $address['state'] = trim($state);
+        }
+        if (is_string($countryCode) && trim($countryCode) !== '') {
+            $address['countryCode'] = trim($countryCode);
+            // WHMCS typically stores country as ISO2; if we don't know the name, keep it consistent
+            $address['country'] = trim($countryCode);
+        }
+
+        if (!empty($address)) {
+            $customer['address'] = $address;
+        }
+
+        if (!empty($customer)) {
+            $customerOrder['customer'] = $customer;
+        }
+
+        // Order identifiers/description
+        if ($invoiceId > 0) {
+            $customerOrder['customId'] = (string) $invoiceId;
+        }
+
+        // Amount breakdown + items (invoice-aware when possible)
+        $invoice = null;
+        if ($invoiceId > 0) {
+            try {
+                $invoice = Capsule::table('tblinvoices')->where('id', $invoiceId)->first();
+            } catch (\Throwable $e) {
+                $invoice = null;
+            }
+        }
+
+        $subtotal = $invoice ? self::toMoney($invoice->subtotal ?? 0) : 0.0;
+        $tax1 = $invoice ? self::toMoney($invoice->tax ?? 0) : 0.0;
+        $tax2 = $invoice ? self::toMoney($invoice->tax2 ?? 0) : 0.0;
+        $credit = $invoice ? self::toMoney($invoice->credit ?? 0) : 0.0;
+        $invoiceTotal = $invoice ? self::toMoney($invoice->total ?? 0) : 0.0;
+        $total = $invoiceTotal > 0 ? $invoiceTotal : self::toMoney($amount);
+        $totalTax = $tax1 + $tax2;
+
+        $expected = $subtotal + $totalTax;
+        $discount = 0.0;
+        if ($credit > 0) {
+            $discount = $credit;
+        } elseif ($expected > 0 && $total >= 0 && $expected > $total) {
+            $discount = $expected - $total;
+        }
+
+        $customerOrder['amount'] = [
+            'total' => $total,
+            'handling' => 0,
+            'insurance' => 0,
+            'discount' => $discount,
+            'shipping' => 0,
+            'shippingDiscount' => 0,
+            'totalTax' => $totalTax,
+        ];
+
+        // Build items from invoice items when available
+        $items = [];
+        if ($invoiceId > 0) {
+            try {
+                $invoiceItems = Capsule::table('tblinvoiceitems')
+                    ->where('invoiceid', $invoiceId)
+                    ->orderBy('id', 'asc')
+                    ->get();
+                $runningAllocated = 0.0;
+
+                foreach ($invoiceItems as $idx => $ii) {
+                    $desc = is_string($ii->description ?? null) ? trim((string) $ii->description) : '';
+                    $lineAmount = self::toMoney($ii->amount ?? 0);
+                    $type = is_string($ii->type ?? null) ? trim((string) $ii->type) : '';
+                    $relid = (int) ($ii->relid ?? 0);
+
+                    if ($desc === '' && $lineAmount == 0.0) {
+                        continue;
+                    }
+
+                    $item = [
+                        'name' => ($desc !== '' ? $desc : ($type !== '' ? $type : 'Item')),
+                        'description' => '',
+                        'currency' => ($currency !== '' ? $currency : null),
+                        'amount' => $lineAmount,
+                        'quantity' => 1,
+                        'tax' => 0,
+                        'sku' => ($type !== '' && $relid > 0) ? ($type . ':' . $relid) : '',
+                    ];
+
+                    // Category (best-effort)
+                    $category = null;
+                    $typeLower = strtolower($type);
+                    if ($typeLower === 'domain' || $typeLower === 'hosting' || $typeLower === 'addon' || $typeLower === 'upgrade') {
+                        $category = 'DigitalGoods';
+                    } elseif ($typeLower === 'addfunds') {
+                        $category = 'Service';
+                    }
+                    if ($category !== null) {
+                        $item['category'] = $category;
+                    }
+
+                    // Remove null currency key if unknown
+                    if ($item['currency'] === null) {
+                        unset($item['currency']);
+                    }
+
+                    // Allocate tax proportionally when possible
+                    $isTaxed = (string) ($ii->taxed ?? '') === '1';
+                    if ($isTaxed && $subtotal > 0 && $totalTax > 0 && $lineAmount > 0) {
+                        $allocated = round(($lineAmount / $subtotal) * $totalTax, 2);
+                        $runningAllocated += $allocated;
+                        $item['tax'] = $allocated;
+                    }
+
+                    $items[] = $item;
+                }
+
+                // Fix rounding remainder by adjusting last taxed item
+                if ($totalTax > 0 && !empty($items)) {
+                    $remainder = round($totalTax - $runningAllocated, 2);
+                    if (abs($remainder) >= 0.01) {
+                        for ($j = count($items) - 1; $j >= 0; $j--) {
+                            if (!empty($items[$j]['tax'])) {
+                                $items[$j]['tax'] = round(((float) $items[$j]['tax']) + $remainder, 2);
+                                break;
+                            }
+                        }
+                    }
+                }
+            } catch (\Throwable $e) {
+                // ignore invoice items
+            }
+        }
+
+        if (!empty($items)) {
+            $customerOrder['items'] = $items;
+            // Description as first item name (best-effort)
+            if (!isset($customerOrder['description']) && isset($items[0]['name'])) {
+                $customerOrder['description'] = (string) $items[0]['name'];
+            }
+        }
+
+        return $customerOrder;
+    }
+
     private static function normalizeYesNoToBool($rawValue): bool
     {
         if (is_string($rawValue)) {
@@ -27,7 +322,7 @@ class PaymentHoodHandler
             // Any other non-empty string (including corrupted long strings) => treat as enabled
             return $normalized !== '';
         }
-        
+
         return !empty($rawValue);
     }
 
@@ -53,7 +348,7 @@ class PaymentHoodHandler
             return false;
         }
     }
-    
+
     /**
      * Returns true when sandbox mode is enabled (IsSandboxActivated).
      * - Prefers WHMCS gateway variables when available
@@ -77,7 +372,7 @@ class PaymentHoodHandler
                 require_once $functionsPath;
             }
         }
-        
+
         $rawSandboxValue = null;
 
         // Only call getGatewayVariables() when the gateway is activated.
@@ -86,24 +381,24 @@ class PaymentHoodHandler
             $gatewayVars = getGatewayVariables(self::PAYMENTHOOD_GATEWAY);
             $rawSandboxValue = $gatewayVars['IsSandboxActivated'] ?? null;
         }
-        
+
         if ($rawSandboxValue === null) {
             $rawSandboxValue = Capsule::table('tblpaymentgateways')
                 ->where('gateway', self::PAYMENTHOOD_GATEWAY)
                 ->whereRaw('LOWER(setting) = ?', ['issandboxactivated'])
                 ->value('value');
         }
-        
+
         if ($rawSandboxValue === null) {
             $rawSandboxValue = '';
         }
-        
+
         // If a long non-standard value is stored, try to decrypt it.
         if (is_string($rawSandboxValue)) {
             $trimmed = trim($rawSandboxValue);
             $normalized = strtolower($trimmed);
             $isStandard = in_array($normalized, ['on', '1', 'yes', 'true', '', '0', 'no', 'false'], true);
-            
+
             if (!$isStandard && $trimmed !== '' && strlen($trimmed) > 10 && function_exists('decrypt')) {
                 try {
                     $rawSandboxValue = (string) decrypt($trimmed);
@@ -114,7 +409,7 @@ class PaymentHoodHandler
                 $rawSandboxValue = $trimmed;
             }
         }
-        
+
         return self::normalizeYesNoToBool($rawSandboxValue);
     }
 
@@ -367,24 +662,30 @@ class PaymentHoodHandler
                 ]);
 
                 $callbackUrl = rtrim(self::getSystemUrl(), '/') . '/modules/gateways/callback/paymenthood.php?invoiceid=' . $invoiceId;
+
+                $customerOrder = self::buildCustomerOrderPayload($clientId, $invoiceId, (string) $currency, $amount, $params);
+
                 $postData = [
                     'referenceId' => (string) $invoiceId,
                     'amount' => $amount,
                     'currency' => $currency,
                     'autoCapture' => true,
                     'webhookUrl' => $callbackUrl,
-                    'customerOrder' => [
-                        'customer' => [
-                            'customerId' => (string) $clientId,
-                            'email' => $clientEmail,
-                        ],
-                    ],
+                    'customerOrder' => $customerOrder,
                     'returnUrl' => $callbackUrl,
                     'showPayRecurringInCheckout' => $hasRecurringItem,
                 ];
-                self::safeLogModuleCall('handler_redirect_decision foooooooo', [
-                    'postData' => $postData
-                ], []);
+
+                // Attach selected payment profile from session (set by checkout page profile picker)
+                $selectedProfileId = $_SESSION['paymenthood_profile_id'] ?? null;
+                if (!empty($selectedProfileId) && $selectedProfileId !== 'creditcard') {
+                    $postData['paymentProfileId'] = (string) $selectedProfileId;
+                    self::safeLogModuleCall('handler_selected_profile', [
+                        'invoiceId' => $invoiceId,
+                    ], [
+                        'paymentProfileId' => $selectedProfileId,
+                    ]);
+                }
 
                 try {
                     $response = self::callApi(self::paymenthood_getPaymentBaseUrl() . "/apps/{$appId}/payments/hosted-page", $postData, $token);
@@ -500,7 +801,7 @@ class PaymentHoodHandler
                 $html = $sandboxNotice;
                 $html .= '<div class="alert alert-info">A payment session is already in progress for this invoice.</div>';
                 $html .= '<a href="' . htmlspecialchars($redirectUrl) . '" class="btn btn-primary btn-block">Continue to Payment</a>';
-                return $html . self::loadHidePaymentMethodsJS();
+                return $html;
             }
 
             // Fallback: show a warning if redirect URL is missing
@@ -512,14 +813,18 @@ class PaymentHoodHandler
             ]);
             $html = $sandboxNotice;
             $html .= '<div class="alert alert-warning">This invoice cannot be paid via PaymentHood at the moment.</div>';
-            return $html . self::loadHidePaymentMethodsJS();
+            return $html;
         } else {
             // No payment found, show the payment button
             $systemUrl = self::getSystemUrl();
             $formAction = $systemUrl . 'viewinvoice.php?id=' . $invoiceId;
 
             $html = $sandboxNotice;
-            $html .= '<form id="paymenthood-form" method="post" action="' . htmlspecialchars($formAction) . '">
+            $html .= '<div id="paymenthood-checkout-message" class="paymenthood-checkout-message" style="display:none"></div>';
+            $html .= '<div id="paymenthood-profiles-container" class="paymenthood-profiles-container" style="display:none">'
+                   . '<div class="paymenthood-profiles-loading">Loading payment methods...</div>'
+                   . '</div>';
+            $html .= '<form id="paymenthood-form" method="post" action="' . htmlspecialchars($formAction) . '" style="margin-top:15px;">
                         <input type="hidden" name="invoiceid" value="' . htmlspecialchars($invoiceId) . '" />
                         <input type="hidden" name="paymentmethod" value="' . self::PAYMENTHOOD_GATEWAY . '" />
                         <button type="submit" class="btn btn-success btn-block">Pay Now with PaymentHood</button>
@@ -538,61 +843,8 @@ class PaymentHoodHandler
                 ], []);
             }
 
-            return $html . $autoSubmitJs . self::loadHidePaymentMethodsJS();
+            return $html . $autoSubmitJs;
         }
-    }
-
-    public static function loadHidePaymentMethodsJS()
-    {
-        return <<<HTML
-<script>
-(function() {
-    function hidePaymentMethodSelector() {
-        // Hide all radio buttons and their containers
-        var radios = document.querySelectorAll("input[type='radio'][name='paymentmethod']");
-        radios.forEach(function(radio) {
-            var container = radio.closest('.form-group') || radio.closest('.panel') || radio.closest('div.payment-methods');
-            if (container) {
-                container.style.display = 'none';
-            } else {
-                var parent = radio.closest('label') || radio.parentElement;
-                if (parent) parent.style.display = 'none';
-            }
-        });
-
-        // Hide dropdown and its container
-        var dropdown = document.querySelector("select[name='paymentmethod']");
-        if (dropdown) {
-            var container = dropdown.closest('.form-group') || dropdown.closest('.panel') || dropdown.parentElement;
-            if (container) {
-                container.style.display = 'none';
-            } else {
-                dropdown.style.display = 'none';
-            }
-        }
-
-        // Hide any labels for payment method selection
-        var labels = document.querySelectorAll('label[for*="paymentmethod"], label');
-        labels.forEach(function(label) {
-            if (label.textContent.match(/payment\s*method/i)) {
-                label.style.display = 'none';
-            }
-        });
-    }
-
-    // Run initially
-    hidePaymentMethodSelector();
-
-    // Observe the entire body for dynamically added content
-    if (window.MutationObserver) {
-        var observer = new MutationObserver(function() {
-            hidePaymentMethodSelector();
-        });
-        observer.observe(document.body, { childList: true, subtree: true });
-    }
-})();
-</script>
-HTML;
     }
 
     public static function processUnpaidInvoices()
@@ -710,20 +962,26 @@ HTML;
             $appId = $credentials['appId'];
             $token = $credentials['token'];
 
+            $invoiceIdInt = (int) $invoiceId;
+            $currency = self::getInvoiceCurrencyCode($invoiceIdInt);
+            $customerOrder = self::buildCustomerOrderPayload((int) $clientId, $invoiceIdInt, $currency, $amount, []);
+
             self::safeLogModuleCall('createAutoPayment', ['appId' => $appId]);
             $callbackUrl = rtrim(self::getSystemUrl(), '/') . '/modules/gateways/callback/paymenthood.php?invoiceid=' . $invoiceId;
 
             $postData = [
                 "referenceId" => $invoiceId,
                 "amount" => $amount,
+                "currency" => $currency,
                 "autoCapture" => true,
                 "webhookUrl" => $callbackUrl,
-                "customerOrder" => [
-                    "customer" => [
-                        "customerId" => $clientId,
-                    ]
-                ]
+                "customerOrder" => $customerOrder,
             ];
+
+            // Remove currency if unknown (avoid sending null/empty to API)
+            if (empty($postData['currency'])) {
+                unset($postData['currency']);
+            }
 
             $response = self::callApi(self::paymenthood_getPaymentBaseUrl() . "/apps/{$appId}/payments/auto-payment", $postData, $token);
             self::safeLogModuleCall('createAutoPayment - result', $response);
@@ -949,14 +1207,7 @@ HTML;
 
     public static function getGatewayCredentials()
     {
-        self::safeLogModuleCall('getGatewayCredentials - start', [], []);
-
         $useSandbox = self::isSandboxModeEnabled();
-
-        self::safeLogModuleCall('getGatewayCredentials - mode selected', [
-            'useSandbox' => $useSandbox
-        ], []);
-
         $appIdSetting = $useSandbox ? 'SandboxAppId' : 'LiveAppId';
         $tokenSetting = $useSandbox ? 'SandboxAppToken' : 'LiveAppToken';
 

@@ -8,7 +8,16 @@ error_reporting(E_ALL);
 if (!defined("WHMCS"))
     die("This file cannot be accessed directly");
 
-require_once __DIR__ . '/../addons/paymenthood/paymenthoodhandler.php';
+$handlerPath = __DIR__ . '/../addons/paymenthood/paymenthoodhandler.php';
+if (!file_exists($handlerPath)) {
+    die('PaymentHood installation incomplete: Missing required file at modules/addons/paymenthood/paymenthoodhandler.php. Please ensure ALL plugin files and directories are uploaded to your WHMCS installation.');
+}
+require_once $handlerPath;
+
+// Verify the class was loaded successfully
+if (!class_exists('PaymentHoodHandler')) {
+    die('PaymentHood installation error: The file modules/addons/paymenthood/paymenthoodhandler.php exists but the PaymentHoodHandler class could not be loaded. The file may be corrupted or incomplete. Please re-upload the file ensuring it is transferred in binary mode (not ASCII mode in FTP) and verify the file size matches the original.');
+}
 
 // Load WHMCS functions if not already loaded
 if (!function_exists('addInvoiceRefund')) {
@@ -18,10 +27,24 @@ if (!function_exists('localAPI')) {
     require_once ROOTDIR . '/includes/functions.php';
 }
 
-define('paymenthood_GATEWAY', 'paymenthood');
+if (!defined('paymenthood_GATEWAY')) {
+    define('paymenthood_GATEWAY', 'paymenthood');
+}
 
 // Handle activation return before any output
 paymenthood_handleActivationReturn();
+
+/**
+ * Gateway module metadata (used by WHMCS module discovery/UI, including Apps & Integrations).
+ */
+function paymenthood_MetaData()
+{
+    return [
+        'DisplayName' => 'PaymentHood (Secure Invoice Payments)',
+        // WHMCS gateway module API version (1.1 is current for modern gateway modules).
+        'APIVersion' => '1.1',
+    ];
+}
 
 function paymenthood_config()
 {
@@ -42,7 +65,7 @@ function paymenthood_config()
         ],
         'Description' => [
             'Type' => 'System',
-            'Value' => 'Pay invoices securely using PaymentHood.'
+            'Value' => 'Accept payments through PaymentHood with support for multiple payment gateways, subscription management, and secure payment processing. Seamlessly integrate with your WHMCS billing system for automated invoice payments.'
         ],
         'activation' => [
             'FriendlyName' => 'Activation',
@@ -71,6 +94,15 @@ function paymenthood_config()
             'Description' => paymenthood_getManageLiveGatewaysLink(),
         ];
     }
+
+    // Add checkout message field
+    $config['checkoutMessage'] = [
+        'FriendlyName' => 'Checkout Message',
+        'Type' => 'textarea',
+        'Rows' => '3',
+        'Description' => 'Optional message to display to customers on the checkout page above payment methods. Supports HTML.',
+        'Default' => 'To proceed with your payment, please click "Complete Order".<br>You will then be redirected to PaymentHood, where you can choose your preferred payment method or gateway.',
+    ];
 
     return $config;
 }
@@ -223,6 +255,9 @@ function paymenthood_handleActivationReturn()
             // Store license Id
             paymenthood_saveGatewaySetting(paymenthood_GATEWAY, 'licenseId', $licenseId);
 
+            // Create custom field for payment provider storage
+            paymenthood_createCustomFields();
+
             // Redirect to clean URL (remove query parameters)
             $cleanUrl = strtok($_SERVER['REQUEST_URI'], '?');
             header("Location: " . $cleanUrl);
@@ -348,6 +383,64 @@ function paymenthood_saveGatewaySetting($gateway, $setting, $value)
             'gateway' => $gateway,
             'setting' => $setting
         ], [
+            'error' => $e->getMessage()
+        ]);
+    }
+}
+
+function paymenthood_createCustomFields()
+{
+    try {
+        $now = date('Y-m-d H:i:s');
+
+        $fields = [
+            [
+                'fieldname' => 'paymenthood_provider',
+                'description' => 'PaymentHood Payment Provider',
+            ],
+            [
+                'fieldname' => 'paymenthood_app_id',
+                'description' => 'PaymentHood App ID',
+            ],
+            [
+                'fieldname' => 'paymenthood_payment_id',
+                'description' => 'PaymentHood Payment ID',
+            ],
+        ];
+
+        foreach ($fields as $field) {
+            $fieldName = $field['fieldname'];
+            $exists = Capsule::table('tblcustomfields')
+                ->where('type', 'invoice')
+                ->where('fieldname', $fieldName)
+                ->exists();
+
+            if ($exists) {
+                continue;
+            }
+
+            Capsule::table('tblcustomfields')->insert([
+                'type' => 'invoice',
+                'fieldname' => $fieldName,
+                'fieldtype' => 'text',
+                'description' => $field['description'],
+                'fieldoptions' => '',
+                'regexpr' => '',
+                'adminonly' => 'on',
+                'required' => '',
+                'showorder' => 'on',
+                'showinvoice' => '',
+                'sortorder' => 0,
+                'created_at' => $now,
+                'updated_at' => $now,
+            ]);
+
+            PaymentHoodHandler::safeLogModuleCall('gateway_custom_field_created', [
+                'fieldname' => $fieldName,
+            ], []);
+        }
+    } catch (\Throwable $e) {
+        PaymentHoodHandler::safeLogModuleCall('gateway_custom_field_error', [], [
             'error' => $e->getMessage()
         ]);
     }
