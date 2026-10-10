@@ -147,7 +147,7 @@ Smarty template for subscription management:
 ## 🚀 Installation
 
 ### Prerequisites
-- WHMCS 7.0 or higher
+- WHMCS 8.0 or higher
 - PHP 7.4 or higher
 - cURL extension enabled
 - MySQL/MariaDB database
@@ -334,6 +334,18 @@ Contributions are welcome! Please:
 
 ---
 
+## About PaymentHood
+
+[PaymentHood](https://www.paymenthood.com) is a payment orchestration platform that connects your store to 30+ payment providers through a single integration — with automatic routing, failover, webhook verification and server-side confirmation handled for you. Add or switch providers from a dashboard without touching code, and charge one-time or recurring invoices on WHMCS.
+
+- 🔌 **One integration, 30+ providers** — PayPal, Stripe, Adyen, Paystack, Razorpay, Binance Pay and more
+- 🆓 **Free** — no per-transaction fee from PaymentHood; you pay only your provider's processing fees
+- 🔁 **Automatic routing & failover** between providers
+- 🧾 **Recurring / subscription billing** with automatic renewals
+- 🛡️ **Signed webhooks + server-side verification** built in
+
+**Links:** [Website](https://www.paymenthood.com) · [WHMCS integration](https://www.paymenthood.com/integrations/whmcs/) · [Installation guide](https://www.paymenthood.com/integrations/whmcs/installation/) · [Docs](https://docs.paymenthood.com) · [Create a free account](https://console.paymenthood.com/auth/signup)
+
 ## 📄 License
 
 This plugin is proprietary software provided by PaymentHood. All rights reserved.
@@ -342,7 +354,14 @@ This plugin is proprietary software provided by PaymentHood. All rights reserved
 
 ## 🔄 Version History
 
-### Version 1.0.0 (Current)
+### Version 1.2.4 (Current)
+- Fix: the gateway module no longer changes PHP's global error settings (`display_errors`, `display_startup_errors`, `error_reporting`) when WHMCS loads it. This stops cart and checkout pages from answering HTTP 500 on unrelated PHP warnings and avoids exposing server paths to visitors.
+- See the GitHub releases page for the full changelog: https://github.com/paymenthood/PaymentHood.Plugins.WHMCS/releases
+
+### Version 1.2.3
+- See the GitHub releases page for the full changelog: https://github.com/paymenthood/PaymentHood.Plugins.WHMCS/releases
+
+### Version 1.0.0
 - Initial release
 - OAuth2 activation flow
 - Hosted payment pages

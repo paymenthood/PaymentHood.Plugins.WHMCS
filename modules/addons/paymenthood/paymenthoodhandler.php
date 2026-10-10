@@ -1714,6 +1714,199 @@ class PaymentHoodHandler
         return rtrim('https://console.paymenthood.com/', '/');
     }
 
+    // ── Refund two-factor authentication ────────────────────────────────
+    //
+    // The refund and mark-as-refund endpoints are 2FA-protected. A missing or
+    // wrong code comes back as a typed exception envelope rather than a plain
+    // HTTP status:
+    //
+    //   {"TypeName":"Invalid2FaException", "TypeFullName":"...", ...}
+    //
+    // That case is recoverable: prompt for a code and retry. Any other API
+    // error goes through the ordinary refund failure path.
+
+    const REFUND_2FA_INVALID_CODE = 'invalid_code';
+
+    /** Session key holding a one-shot prompt flag for the admin UI. */
+    const REFUND_2FA_SESSION_KEY = 'paymenthood_refund_2fa';
+
+    /**
+     * Classify a PaymentHood API response as a 2FA failure.
+     *
+     * @param  mixed $response Decoded array or raw response body.
+     * @return string|null One of the REFUND_2FA_* constants, or null.
+     */
+    public static function detectTwoFactorError($response)
+    {
+        $typeNames = [];
+        $raw = '';
+
+        if (is_string($response)) {
+            $raw = $response;
+            $decoded = json_decode($response, true);
+            if (is_array($decoded)) {
+                $response = $decoded;
+            }
+        }
+
+        if (is_array($response)) {
+            foreach (['TypeName', 'TypeFullName', 'typeName', 'typeFullName'] as $key) {
+                if (isset($response[$key]) && is_string($response[$key])) {
+                    $typeNames[] = $response[$key];
+                }
+            }
+            if ($raw === '') {
+                $raw = (string) json_encode($response);
+            }
+        }
+
+        // Prefer the typed field; fall back to the raw body so a wrapped or
+        // re-serialised envelope is still recognised.
+        $haystacks = $typeNames !== [] ? $typeNames : [$raw];
+
+        foreach ($haystacks as $haystack) {
+            if (stripos($haystack, 'Invalid2FaException') !== false) {
+                return self::REFUND_2FA_INVALID_CODE;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Read the authenticator code the operator supplied on the refund form.
+     *
+     * The field is injected into WHMCS's own refund form by the admin hook, so
+     * it arrives in the same POST that triggers paymenthood_refund().
+     */
+    public static function readRefundOtpCode(): string
+    {
+        $code = isset($_REQUEST['paymenthood_otpcode']) ? (string) $_REQUEST['paymenthood_otpcode'] : '';
+        $code = preg_replace('/\D/', '', $code);
+
+        // Authenticator codes are 6 digits; 8 covers backup/recovery formats.
+        if ($code === '' || strlen($code) < 6 || strlen($code) > 8) {
+            return '';
+        }
+
+        return $code;
+    }
+
+    /**
+     * Record that the admin UI should prompt for a code on this page render.
+     */
+    /**
+     * Make sure a session exists before touching $_SESSION.
+     *
+     * A gateway refund does not always run with a started session, and the
+     * prompt is useless if the flag is silently dropped.
+     */
+    private static function ensureSession(): bool
+    {
+        if (session_status() === PHP_SESSION_ACTIVE) {
+            return true;
+        }
+
+        if (session_status() === PHP_SESSION_DISABLED || headers_sent()) {
+            return false;
+        }
+
+        return @session_start();
+    }
+
+    /** Gateway-setting key used as the session-independent prompt store. */
+    const REFUND_2FA_STORE_SETTING = 'refund2faPrompt';
+
+    /** How long a stored prompt stays valid, in seconds. */
+    const REFUND_2FA_TTL = 180;
+
+    public static function flagRefund2fa(string $reason, int $invoiceId, string $message = ''): void
+    {
+        $flag = [
+            'reason'    => $reason,
+            'invoiceId' => $invoiceId,
+            'message'   => $message,
+            'at'        => time(),
+        ];
+
+        // Primary store is the gateway settings table, not the session. WHMCS
+        // may run the refund over AJAX, in which case no admin page is rendered
+        // during that request and a session flag would have to survive until
+        // the next one — assuming a session exists at all. The DB store has
+        // neither problem, and is already how app-inactive state is kept.
+        $stored = false;
+        try {
+            self::saveGatewaySetting(self::REFUND_2FA_STORE_SETTING, json_encode($flag));
+            // saveGatewaySetting handles its own errors and returns nothing, so
+            // read back rather than assume the write landed. This log line is
+            // the only way to tell a missing prompt from a failed store.
+            $stored = (string) self::getGatewaySetting(self::REFUND_2FA_STORE_SETTING) !== '';
+        } catch (\Throwable $e) {
+            $stored = false;
+        }
+
+        // Session too, so a prompt in the same request is picked up without a
+        // second DB read.
+        if (self::ensureSession()) {
+            $_SESSION[self::REFUND_2FA_SESSION_KEY] = $flag;
+        }
+
+        // Confirms the prompt was recorded, so a missing dialog can be traced
+        // to the admin hook rather than to the refund call.
+        self::safeLogModuleCall('refund_2fa_flag_set', [
+            'reason'    => $reason,
+            'invoiceId' => $invoiceId,
+        ], [
+            'storedInDb'      => $stored,
+            'storedInSession' => session_status() === PHP_SESSION_ACTIVE,
+        ]);
+    }
+
+    /**
+     * Read and clear the prompt flag. One-shot: a reload must not re-prompt.
+     */
+    public static function consumeRefund2faFlag()
+    {
+        $flag = null;
+
+        if (self::ensureSession() && !empty($_SESSION[self::REFUND_2FA_SESSION_KEY])) {
+            $flag = $_SESSION[self::REFUND_2FA_SESSION_KEY];
+            unset($_SESSION[self::REFUND_2FA_SESSION_KEY]);
+        }
+
+        if (!is_array($flag)) {
+            $raw = self::getGatewaySetting(self::REFUND_2FA_STORE_SETTING);
+            $decoded = is_string($raw) && $raw !== '' ? json_decode($raw, true) : null;
+            if (is_array($decoded)) {
+                $flag = $decoded;
+            }
+        }
+
+        // Always clear the stored copy, including a stale one, so the prompt
+        // cannot reappear on later page loads.
+        $stored = self::getGatewaySetting(self::REFUND_2FA_STORE_SETTING);
+        if (is_string($stored) && $stored !== '') {
+            try {
+                self::saveGatewaySetting(self::REFUND_2FA_STORE_SETTING, '');
+            } catch (\Throwable $e) {
+                // Nothing useful to do; a stale prompt is not worth failing on.
+            }
+        }
+
+        if (!is_array($flag)) {
+            return null;
+        }
+
+        // Ignore anything older than the TTL: it belongs to a refund the
+        // operator has long since navigated away from.
+        $at = isset($flag['at']) ? (int) $flag['at'] : 0;
+        if ($at > 0 && (time() - $at) > self::REFUND_2FA_TTL) {
+            return null;
+        }
+
+        return $flag;
+    }
+
     public static function paymenthood_getPaymentAppBaseUrl(): string
     {
         return rtrim('https://appapi.paymenthood.com/api/', '/');
