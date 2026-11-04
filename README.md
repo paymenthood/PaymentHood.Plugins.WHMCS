@@ -25,7 +25,7 @@
 - **Duplicate Payment Prevention**: Intelligent handling of duplicate payment attempts
 
 ### Security & Reliability
-- **Webhook Authentication**: Bearer token validation for incoming webhooks
+- **Webhook Authentication**: Bearer token validation for incoming webhooks, plus HMAC signature validation when a signing secret is stored
 - **Secure Credential Storage**: Encrypted storage of API credentials
 - **Comprehensive Logging**: Detailed module call logging for debugging
 - **Error Handling**: Graceful fallback mechanisms
@@ -94,9 +94,12 @@ Handles payment notifications and return URLs:
 - `Processing` → Maintains pending state
 
 **Security Features:**
-- Webhook token validation via Bearer authentication
+- Webhook token validation via Bearer authentication (constant-time comparison)
+- Webhook signature validation (HMAC-SHA256 over the timestamp and the raw request body, 5 minute window) when a signing secret is stored for the active app. A webhook with a missing, malformed, stale or wrong signature is refused with HTTP 401 and the invoice is not touched. Without a stored secret only the Bearer token is checked, as before.
+- The webhook body is not trusted for payment state: the callback re-reads the payment from the PaymentHood API
+- Payment is recorded once per PaymentHood transaction, under a per-invoice lock
+- A captured payment is not recorded automatically if the invoice is Cancelled or in a different currency; it is logged for admin review
 - HTTPS-only communication
-- Request signature verification
 
 ---
 
@@ -147,8 +150,8 @@ Smarty template for subscription management:
 ## 🚀 Installation
 
 ### Prerequisites
-- WHMCS 8.0 or higher
-- PHP 7.4 or higher
+- WHMCS 8.0 or higher. Compatible with the latest WHMCS, 9.1 (tested on 9.1.0: activation, one-time payment and webhook signature verification)
+- PHP 7.4 or higher (WHMCS 9.0 and later themselves require PHP 8.2 or higher)
 - cURL extension enabled
 - MySQL/MariaDB database
 - Valid PaymentHood merchant account
@@ -200,12 +203,15 @@ The gateway automatically configures after OAuth activation:
 - **App ID**: Your PaymentHood application identifier
 - **Access Token**: OAuth-generated bearer token
 - **Webhook Token**: Auto-generated for webhook authentication
+- **Webhook Signing Secret**: Received from PaymentHood at activation, one per app (sandbox and live). Stored with the app credentials, never shown back and never logged
 
 ### Webhook Configuration
 Webhooks are automatically registered during activation:
 - **Endpoint**: `https://yourdomain.com/modules/gateways/callback/paymenthood.php`
-- **Authentication**: Bearer token (auto-generated)
+- **Authentication**: Bearer token (auto-generated), plus the HMAC signature when a signing secret is stored
 - **Events**: Payment state changes
+
+The signing secret is fetched only during activation. If the secret is rotated in PaymentHood, run **Activate PaymentHood** again so WHMCS picks up the new one; until then signed webhooks are refused with 401. Plugin installs that have not been re-activated since signing was introduced keep working on the Bearer token alone.
 
 ### Cron Configuration
 Ensure WHMCS cron is running regularly:
@@ -266,7 +272,7 @@ All operations are logged via WHMCS's `logModuleCall()`:
 
 ### Best Practices
 1. **HTTPS Required**: All communication must use TLS/SSL
-2. **Webhook Validation**: Always validates Bearer token
+2. **Webhook Validation**: Always validates the Bearer token; also validates the HMAC signature when a signing secret is stored
 3. **SQL Injection Prevention**: Uses Capsule ORM with parameterized queries
 4. **XSS Protection**: All output is HTML-escaped
 5. **CSRF Protection**: WHMCS built-in token validation
@@ -275,6 +281,7 @@ All operations are logged via WHMCS's `logModuleCall()`:
 ### Token Security
 - Access tokens never exposed to frontend
 - Webhook tokens use cryptographically secure random generation
+- The webhook signing secret is used as the literal `whsec_...` string and is compared in constant time; a refusal is logged with its reason (`missing`, `malformed`, `outside_window`, `mismatch`), never with the secret, the header or the body
 - Bearer authentication for all API calls
 
 ---
@@ -354,7 +361,12 @@ This plugin is proprietary software provided by PaymentHood. All rights reserved
 
 ## 🔄 Version History
 
-### Version 1.2.4 (Current)
+### Version 1.3.0 (Current)
+- New: webhook signature verification. When PaymentHood returns a webhook signing secret at activation, the callback checks the HMAC signature of every webhook and refuses an invalid one with HTTP 401 before touching the invoice. Without a stored secret only the Bearer token is checked, as before. Re-run **Activate PaymentHood** to fetch the secret.
+- Fix: a captured payment is recorded once per transaction under a per-invoice lock, and is not recorded automatically for a Cancelled invoice, a different currency or an invalid amount; it is logged for admin review.
+- Logging: webhook signature results are logged (`callback_webhook_signature_checked`, `callback_webhook_signature_refused`); authorization codes, signing secrets and the webhook token are no longer written to the module log.
+
+### Version 1.2.4
 - Fix: the gateway module no longer changes PHP's global error settings (`display_errors`, `display_startup_errors`, `error_reporting`) when WHMCS loads it. This stops cart and checkout pages from answering HTTP 500 on unrelated PHP warnings and avoids exposing server paths to visitors.
 - See the GitHub releases page for the full changelog: https://github.com/paymenthood/PaymentHood.Plugins.WHMCS/releases
 

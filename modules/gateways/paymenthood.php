@@ -231,7 +231,7 @@ function paymenthood_handleActivationReturn()
             PaymentHoodHandler::safeLogModuleCall('gateway_activation_apps_received', [
                 'count' => count($apps)
             ], [
-                'apps' => $apps
+                'apps' => paymenthood_redactApps($apps)
             ]);
 
             // Process each app (live and sandbox)
@@ -244,24 +244,34 @@ function paymenthood_handleActivationReturn()
                     PaymentHoodHandler::safeLogModuleCall('gateway_activation_missing_fields', [
                         'isSandbox' => $isSandbox
                     ], [
-                        'app' => $app
+                        'app' => paymenthood_redactApps([$app])[0]
                     ]);
                     continue;
                 }
+
+                // Webhook signing secret of this app. Stored per app because the live and the sandbox app have
+                // different secrets, and kept like the app token: not a config field, so never shown back. An app
+                // that returns none has signing off, so an old stored value is cleared rather than left to refuse
+                // that app's unsigned webhooks.
+                $signingSecret = paymenthood_readAppField($app, 'webhookSigningSecret');
 
                 // Save credentials with descriptive field names
                 if ($isSandbox) {
                     paymenthood_saveGatewaySetting(paymenthood_GATEWAY, 'SandboxAppId', $appId);
                     paymenthood_saveGatewaySetting(paymenthood_GATEWAY, 'SandboxAppToken', $appAuthCode);
+                    paymenthood_saveGatewaySetting(paymenthood_GATEWAY, 'SandboxWebhookSigningSecret', $signingSecret);
                 } else {
                     paymenthood_saveGatewaySetting(paymenthood_GATEWAY, 'LiveAppId', $appId);
                     paymenthood_saveGatewaySetting(paymenthood_GATEWAY, 'LiveAppToken', $appAuthCode);
+                    paymenthood_saveGatewaySetting(paymenthood_GATEWAY, 'LiveWebhookSigningSecret', $signingSecret);
                 }
 
                 PaymentHoodHandler::safeLogModuleCall('gateway_credentials_saved', [
                     'appId' => $appId,
                     'isSandbox' => $isSandbox
-                ], []);
+                ], [
+                    'webhookSigningSecretStored' => $signingSecret !== '',
+                ]);
 
                 // Sync webhook for this app
                 paymenthood_syncWebhookToken($appId, $appAuthCode);
@@ -295,6 +305,43 @@ function paymenthood_handleActivationReturn()
             ]);
         }
     }
+}
+
+/**
+ * A string field of an app from the licenses response, matched by name ignoring case (the API may send
+ * webhookSigningSecret or WebhookSigningSecret). Empty string when absent or not a string.
+ */
+function paymenthood_readAppField(array $app, string $name): string
+{
+    foreach ($app as $key => $value) {
+        if (is_string($key) && strcasecmp($key, $name) === 0) {
+            return is_string($value) ? trim($value) : '';
+        }
+    }
+
+    return '';
+}
+
+/**
+ * The apps from the licenses response with every secret replaced, safe to log. The authorization code and the
+ * webhook signing secret are credentials and must never reach a log.
+ */
+function paymenthood_redactApps(array $apps): array
+{
+    $secretFields = ['authorizationcode', 'webhooksigningsecret'];
+
+    foreach ($apps as $index => $app) {
+        if (!is_array($app)) {
+            continue;
+        }
+        foreach ($app as $key => $value) {
+            if (is_string($key) && in_array(strtolower($key), $secretFields, true)) {
+                $apps[$index][$key] = '[redacted]';
+            }
+        }
+    }
+
+    return $apps;
 }
 
 function paymenthood_saveCredentials($appId, $accessToken)
@@ -360,18 +407,38 @@ function paymenthood_syncWebhookToken($appId, $token)
     ]);
     $response = curl_exec($ch);
     $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    $curlError = curl_error($ch);
     curl_close($ch);
+
+    // The webhook secret is a credential, so keep it out of the log.
+    $loggedPayload = $payload;
+    $loggedPayload['webhookAuthorizationHeaderParameter']['value'] = '[redacted]';
+
+    $success = $httpCode >= 200 && $httpCode < 300;
+
+    $result = [
+        'httpCode' => $httpCode,
+        'success' => $success,
+        'curlError' => $curlError,
+    ];
+
+    // A successful reply is just the app's settings and is not worth logging. A failed one says why, so keep it.
+    // PaymentHood echoes the webhook token back in the app settings, so blank it before logging.
+    if (!$success && is_string($response)) {
+        $result['responseBody'] = substr(
+            preg_replace('/("webhookAuthorizationHeaderParameter"\s*:\s*")[^"]*(")/i', '$1[redacted]$2', $response),
+            0,
+            2000
+        );
+    }
 
     PaymentHoodHandler::safeLogModuleCall('gateway_webhook_registration_completed', [
         'appId' => $appId,
         'url' => $url,
-        'payload' => $payload
-    ], [
-        'httpCode' => $httpCode,
-        'success' => ($httpCode >= 200 && $httpCode < 300)
-    ]);
+        'payload' => $loggedPayload
+    ], $result);
 
-    return $httpCode >= 200 && $httpCode < 300;
+    return $success;
 }
 
 function paymenthood_saveGatewaySetting($gateway, $setting, $value)

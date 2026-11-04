@@ -887,6 +887,269 @@ class PaymentHoodHandler
         );
     }
 
+    /** How far the signed time may be from this clock, either way. Do not widen without asking the owner. */
+    const WEBHOOK_SIGNATURE_TOLERANCE_SECONDS = 300;
+
+    /**
+     * The webhook signing secret of the app that is currently in use (sandbox or live), or '' when none is stored.
+     *
+     * Kept out of getGatewayCredentials() on purpose: that array is passed around widely and must never be able to
+     * carry the secret into a log line. An empty string means "signing is not set up here", and the callback then
+     * relies on the bearer token alone, as installs from before signing did.
+     */
+    public static function getWebhookSigningSecret(): string
+    {
+        $setting = self::isSandboxModeEnabled() ? 'SandboxWebhookSigningSecret' : 'LiveWebhookSigningSecret';
+
+        // Not getGatewaySetting(): that returns null on a database error, which would read as "no secret" and
+        // skip the check. Let a failed read surface instead.
+        $value = Capsule::table('tblpaymentgateways')
+            ->where('gateway', self::PAYMENTHOOD_GATEWAY)
+            ->whereRaw('LOWER(setting) = ?', [strtolower($setting)])
+            ->orderBy('id', 'desc')
+            ->value('value');
+
+        return is_string($value) ? trim($value) : '';
+    }
+
+    /** Request headers as name => value, from $_SERVER (HTTP_X_FOO_BAR) and getallheaders() when available. */
+    public static function collectRequestHeaders(): array
+    {
+        $headers = [];
+
+        foreach ($_SERVER as $key => $value) {
+            if (is_string($key) && strpos($key, 'HTTP_') === 0 && is_string($value)) {
+                $headers[substr($key, 5)] = $value;
+            }
+        }
+
+        if (function_exists('getallheaders')) {
+            $all = getallheaders();
+            if (is_array($all)) {
+                foreach ($all as $name => $value) {
+                    if (is_string($value)) {
+                        $headers[$name] = $value;
+                    }
+                }
+            }
+        }
+
+        return $headers;
+    }
+
+    /**
+     * Pick the signature header out of a request's headers: any header whose name ends in "-Signature" (underscores
+     * from $_SERVER count as dashes, case ignored) and whose value carries a "v1=" pair.
+     *
+     * The sender names the header after a brand that is a runtime setting on its side, so the name is not hardcoded
+     * here. Which header held the value proves nothing; only the HMAC does.
+     *
+     * @param array<string,mixed> $headers
+     */
+    public static function selectWebhookSignatureHeader(array $headers): ?string
+    {
+        foreach ($headers as $name => $value) {
+            if (!is_string($name) || !is_string($value) || trim($value) === '') {
+                continue;
+            }
+
+            $normalized = strtolower(str_replace('_', '-', $name));
+            if (substr($normalized, -10) === '-signature' && strpos($value, 'v1=') !== false) {
+                return $value;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Check the HMAC signature on a webhook. Pure (no I/O), so it can be tested outside WHMCS.
+     *
+     * Signed value = "{t}.{rawBody}", HMAC-SHA256 keyed with the secret as the literal "whsec_..." string (not
+     * base64-decoded), compared as raw bytes in constant time. $rawBody must be the bytes read off the wire:
+     * re-encoding the JSON changes key order and whitespace and the signature can never match.
+     *
+     * Every secret given is tried and compared, matched or not, so which one signed the request is not readable
+     * from the time taken. The header is parsed by key (a later "vN=" pair is ignored); only t and v1 are read.
+     *
+     * @param string[] $secrets Current secret, plus the previous one during a rotation.
+     * @param int|null $age     Seconds the signed time is behind $now (negative when ahead), once the header was
+     *                          readable. For the log: an outside_window refusal is a clock problem and this tells
+     *                          which clock.
+     * @return string 'valid', 'missing', 'malformed', 'outside_window', 'mismatch' or 'unverifiable'
+     */
+    public static function verifyWebhookSignature(string $rawBody, ?string $header, array $secrets, int $now, ?int &$age = null): string
+    {
+        $age = null;
+
+        if ($header === null || trim($header) === '') {
+            return 'missing';
+        }
+
+        $usable = [];
+        foreach ($secrets as $secret) {
+            if (is_string($secret) && $secret !== '') {
+                $usable[] = $secret;
+            }
+        }
+        if ($usable === []) {
+            return 'unverifiable';
+        }
+
+        $t = null;
+        $v1 = null;
+        foreach (explode(',', $header) as $piece) {
+            $position = strpos($piece, '=');
+            if ($position === false || $position === 0) {
+                continue;
+            }
+
+            $key = trim(substr($piece, 0, $position));
+            $value = trim(substr($piece, $position + 1));
+            if ($key === 't') {
+                $t = $value;
+            } elseif ($key === 'v1') {
+                $v1 = $value;
+            }
+        }
+
+        // t is digits only and a date a person could have signed with (year 9999 at the latest); v1 is a SHA-256 in hex.
+        if ($t === null || $v1 === null
+            || !preg_match('/^[0-9]{1,12}$/', $t) || (int) $t > 253402300799
+            || !preg_match('/^[0-9a-fA-F]{64}$/', $v1)) {
+            return 'malformed';
+        }
+
+        $timestamp = (int) $t;
+        $age = $now - $timestamp;
+        if (abs($age) > self::WEBHOOK_SIGNATURE_TOLERANCE_SECONDS) {
+            return 'outside_window';
+        }
+
+        $presented = hex2bin($v1);
+        $signedValue = $timestamp . '.' . $rawBody;
+
+        $matched = false;
+        foreach ($usable as $secret) {
+            $expected = hash_hmac('sha256', $signedValue, $secret, true);
+            $equal = hash_equals($expected, $presented);
+            $matched = $matched || $equal;
+        }
+
+        return $matched ? 'valid' : 'mismatch';
+    }
+
+    /**
+     * Decide whether a Captured PaymentHood payment may be recorded against a WHMCS invoice.
+     * Pure (no I/O), so it can be unit-tested outside WHMCS.
+     *
+     * Blocks: invoice already Paid or Cancelled, a payment currency that differs from the invoice currency (money in another
+     * currency cannot be recorded against the invoice as-is), and a non-positive amount.
+     * Does NOT block an amount that differs from the invoice balance: WHMCS records a partial payment or an
+     * overpayment truthfully, so the mismatch is only reported for an admin to review.
+     *
+     * @param array $invoice WHMCS GetInvoice result (status, balance, currencycode)
+     * @param array $payment PaymentHood payment (amount, currency, capturedAmount)
+     * @return array{record: bool, reason: string, amountMismatch: bool, capturedMismatch: bool}
+     */
+    public static function evaluateCapturedPayment(array $invoice, array $payment): array
+    {
+        $result = ['record' => true, 'reason' => 'ok', 'amountMismatch' => false, 'capturedMismatch' => false];
+
+        if (($invoice['status'] ?? '') === 'Paid') {
+            $result['record'] = false;
+            $result['reason'] = 'already_paid';
+            return $result;
+        }
+
+        // WHMCS documents that a payment cannot be added to a Cancelled invoice (AddInvoicePayment API). A one-time
+        // checkout that failed cancels its invoice, so a late success for the same invoice lands here: the customer
+        // has paid and an admin has to settle it by hand, which the caller logs prominently.
+        if (($invoice['status'] ?? '') === 'Cancelled') {
+            $result['record'] = false;
+            $result['reason'] = 'invoice_cancelled';
+            return $result;
+        }
+
+        $amount = self::toMoney($payment['amount'] ?? null);
+        if ($amount <= 0) {
+            $result['record'] = false;
+            $result['reason'] = 'invalid_amount';
+            return $result;
+        }
+
+        $paymentCurrency = strtoupper(trim((string) ($payment['currency'] ?? '')));
+        $invoiceCurrency = strtoupper(trim((string) ($invoice['currencycode'] ?? '')));
+        // Only a real ISO code is compared; anything else (a missing or unexpected shape) is not a reason to refuse money.
+        $comparable = preg_match('/^[A-Z]{3}$/', $paymentCurrency) === 1 && preg_match('/^[A-Z]{3}$/', $invoiceCurrency) === 1;
+        if ($comparable && $paymentCurrency !== $invoiceCurrency) {
+            $result['record'] = false;
+            $result['reason'] = 'currency_mismatch';
+            return $result;
+        }
+
+        // Rounded to cents first: a one-cent difference computed in floats is 0.0100000000000051, not 0.01.
+        if (isset($invoice['balance']) && round(abs($amount - self::toMoney($invoice['balance'])), 2) > 0.01) {
+            $result['amountMismatch'] = true;
+        }
+
+        $captured = $payment['capturedAmount'] ?? null;
+        if ($captured !== null && round(abs($amount - self::toMoney($captured)), 2) > 0.01) {
+            $result['capturedMismatch'] = true;
+        }
+
+        return $result;
+    }
+
+    /**
+     * True when WHMCS already has a transaction with this id for the PaymentHood gateway.
+     */
+    public static function isTransactionRecorded(string $transactionId, string $gateway = self::PAYMENTHOOD_GATEWAY): bool
+    {
+        if ($transactionId === '' || $transactionId === 'N/A') {
+            return false;
+        }
+
+        try {
+            return Capsule::table('tblaccounts')
+                ->where('transid', $transactionId)
+                ->where('gateway', $gateway)
+                ->exists();
+        } catch (\Throwable $e) {
+            return false;
+        }
+    }
+
+    private static function invoiceLockName(int $invoiceId): string
+    {
+        return 'paymenthood_invoice_' . $invoiceId;
+    }
+
+    /**
+     * Serialises the check-then-record step of two callbacks for the same invoice (the webhook and the customer's
+     * browser return usually arrive together). Uses a MySQL named lock, which belongs to this request's connection
+     * and is dropped by MySQL if the request dies. Returns false when the lock could not be taken; the caller
+     * still re-checks the invoice, so a failure here only narrows the protection and never blocks a payment.
+     */
+    public static function acquireInvoiceLock(int $invoiceId, int $timeoutSeconds = 10): bool
+    {
+        try {
+            $row = Capsule::selectOne('SELECT GET_LOCK(?, ?) AS acquired', [self::invoiceLockName($invoiceId), $timeoutSeconds]);
+            return $row !== null && (int) $row->acquired === 1;
+        } catch (\Throwable $e) {
+            return false;
+        }
+    }
+
+    public static function releaseInvoiceLock(int $invoiceId): void
+    {
+        try {
+            Capsule::selectOne('SELECT RELEASE_LOCK(?) AS released', [self::invoiceLockName($invoiceId)]);
+        } catch (\Throwable $e) {
+            // The lock dies with the connection anyway.
+        }
+    }
+
     public static function handleInvoice(array $params)
     {
         $appId = null;

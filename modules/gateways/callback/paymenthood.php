@@ -237,7 +237,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             exit;
         }
 
-        processPaymenthoodCallback($referenceId, true);
+        processPaymenthoodCallback($referenceId, true, $rawInput);
 
         http_response_code(200);
         echo json_encode(['status' => 'success', 'message' => 'Webhook processed']);
@@ -264,7 +264,60 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET') {
     exit;
 }
 
-function processPaymenthoodCallback(string $referenceId, bool $validateAuthorization)
+/**
+ * Refuse a webhook whose HMAC signature is not valid, when a signing secret is stored for the active app.
+ *
+ * No secret stored (installs from before signing, or signing never fetched): nothing is checked here and the bearer
+ * token remains the only gate, exactly as before. Secret stored and the signature anything but valid: 401, before
+ * anything on the invoice is touched. The raw body is what is signed, so it is passed in as read off the wire.
+ */
+function paymenthood_enforceWebhookSignature(string $referenceId, ?string $rawBody): void
+{
+    $secret = PaymentHoodHandler::getWebhookSigningSecret();
+    if ($secret === '') {
+        // Logged so an admin can tell "not verifying" from "verifying and fine".
+        PaymentHoodHandler::safeLogModuleCall('callback_webhook_signature_checked', [
+            'referenceId' => $referenceId,
+        ], [
+            'result' => 'skipped',
+            '_note'  => 'No webhook signing secret is stored for the active app, so only the Bearer token was checked. Run Activate PaymentHood again to fetch it.',
+        ]);
+        return;
+    }
+
+    $header = PaymentHoodHandler::selectWebhookSignatureHeader(PaymentHoodHandler::collectRequestHeaders());
+    $age = null;
+    $result = PaymentHoodHandler::verifyWebhookSignature((string) $rawBody, $header, [$secret], time(), $age);
+
+    if ($result === 'valid') {
+        PaymentHoodHandler::safeLogModuleCall('callback_webhook_signature_checked', [
+            'referenceId' => $referenceId,
+        ], [
+            'result' => 'valid',
+        ]);
+        return;
+    }
+
+    // Reason and clock offset only: never the secret, the header or the body.
+    $details = [
+        'reason'     => $result,
+        'remoteAddr' => $_SERVER['REMOTE_ADDR'] ?? 'unknown',
+        '_result'    => 'HTTP 401 Unauthorized returned. Invoice not changed.',
+    ];
+    if ($result === 'outside_window') {
+        $details['clockSkewSeconds'] = abs((int) $age);
+    }
+
+    PaymentHoodHandler::safeLogModuleCall('callback_webhook_signature_refused', [
+        'referenceId' => $referenceId,
+        'source'      => 'webhook (POST)',
+    ], $details);
+
+    http_response_code(401);
+    die('Unauthorized');
+}
+
+function processPaymenthoodCallback(string $referenceId, bool $validateAuthorization, ?string $rawBody = null)
 {
     $credentials = PaymentHoodHandler::getGatewayCredentials();
     $appId = $credentials['appId'];
@@ -325,6 +378,12 @@ function processPaymenthoodCallback(string $referenceId, bool $validateAuthoriza
 
         http_response_code(401);
         die('Unauthorized');
+    }
+
+    // Bearer token first, then the signature, then everything else. The browser return (GET) is not a webhook
+    // and carries no signature.
+    if ($validateAuthorization) {
+        paymenthood_enforceWebhookSignature($referenceId, $rawBody);
     }
 
     $invoiceId = (int) $referenceId;
@@ -457,10 +516,22 @@ function processPaymenthoodCallback(string $referenceId, bool $validateAuthoriza
         unset($_SESSION['paymenthood_redirect_' . $invoiceId]);
 
         // Payment Success
+        // The webhook (POST) and the customer's browser return (GET) normally arrive together, so the
+        // check-then-record step below runs under a per-invoice lock and re-reads the invoice after taking it.
+        $canAcceptOrder = true;
+        $lockTaken = PaymentHoodHandler::acquireInvoiceLock($invoiceId);
         try {
             $invoiceData = localAPI('GetInvoice', ['invoiceid' => $invoiceId]);
+            $decision = PaymentHoodHandler::evaluateCapturedPayment(
+                is_array($invoiceData) ? $invoiceData : [],
+                [
+                    'amount'         => $data['amount'] ?? null,
+                    'currency'       => $data['currency'] ?? null,
+                    'capturedAmount' => $data['capturedAmount'] ?? null,
+                ]
+            );
 
-            if ($invoiceData['status'] === 'Paid') {
+            if ($decision['reason'] === 'already_paid') {
                 // Invoice was already paid (e.g. by credit) before this webhook arrived.
                 // This should not happen because the client-area hook blocks Apply Credit
                 // when a PaymentHood payment exists for an Unpaid invoice. If it does
@@ -474,7 +545,45 @@ function processPaymenthoodCallback(string $referenceId, bool $validateAuthoriza
                     'amount'  => $data['amount'] ?? null,
                     '_result' => 'No automated action taken. Admin must review and issue refund manually if needed.',
                 ]);
+            } elseif (!$decision['record']) {
+                // The customer has been charged but the payment cannot be recorded automatically, and the order must
+                // not be accepted for an unpaid invoice. An admin has to settle this by hand.
+                $canAcceptOrder = false;
+                PaymentHoodHandler::safeLogModuleCall('callback_captured_not_recorded', [
+                    'invoiceId'     => $invoiceId,
+                    'transactionId' => $transactionId !== 'N/A' ? $transactionId : null,
+                    'source'        => $callbackSource,
+                    '_note'         => "ATTENTION: PaymentHood reported Captured for invoice #$invoiceId but the payment was NOT recorded ({$decision['reason']}). The customer may have been charged. Review the invoice and refund or apply the payment manually via the PaymentHood console.",
+                ], [
+                    'reason'          => $decision['reason'],
+                    'amount'          => $data['amount'] ?? null,
+                    'currency'        => $data['currency'] ?? null,
+                    'invoiceStatus'   => $invoiceData['status'] ?? null,
+                    'invoiceCurrency' => $invoiceData['currencycode'] ?? null,
+                    '_result'         => 'No automated action taken.',
+                ]);
+            } elseif (PaymentHoodHandler::isTransactionRecorded((string) $transactionId, PAYMENTHOOD_GATEWAY)) {
+                // Same PaymentHood payment already recorded (a retried or concurrent callback): do nothing.
+                PaymentHoodHandler::safeLogModuleCall('callback_captured_duplicate_skipped', [
+                    'invoiceId'     => $invoiceId,
+                    'transactionId' => $transactionId,
+                    'source'        => $callbackSource,
+                ], [
+                    '_result' => "Transaction #$transactionId is already recorded in WHMCS. Duplicate callback ignored.",
+                ]);
             } else {
+                if ($decision['amountMismatch'] || $decision['capturedMismatch']) {
+                    PaymentHoodHandler::safeLogModuleCall('callback_captured_amount_mismatch', [
+                        'invoiceId'     => $invoiceId,
+                        'transactionId' => $transactionId !== 'N/A' ? $transactionId : null,
+                        '_note'         => "WARNING: the amount PaymentHood captured for invoice #$invoiceId does not match the WHMCS invoice. The payment is recorded as reported (WHMCS keeps a partial payment or overpayment as such); review the invoice.",
+                    ], [
+                        'paymentAmount'  => $data['amount'] ?? null,
+                        'capturedAmount' => $data['capturedAmount'] ?? null,
+                        'invoiceBalance' => $invoiceData['balance'] ?? null,
+                    ]);
+                }
+
                 // Record payment through WHMCS. addInvoicePayment() marks the invoice Paid,
                 // records the transaction, and triggers WHMCS's built-in email hooks
                 // (Invoice Payment Confirmation) — same as Stripe and all official gateways.
@@ -510,6 +619,10 @@ function processPaymenthoodCallback(string $referenceId, bool $validateAuthoriza
             ], [
                 'error' => $e->getMessage()
             ]);
+        } finally {
+            if ($lockTaken) {
+                PaymentHoodHandler::releaseInvoiceLock($invoiceId);
+            }
         }
 
         // Accept any pending order linked to this invoice so WHMCS sends
@@ -520,7 +633,7 @@ function processPaymenthoodCallback(string $referenceId, bool $validateAuthoriza
                 ->where('status', 'Pending')
                 ->value('id');
 
-            if ($orderId) {
+            if ($orderId && $canAcceptOrder) {
                 $acceptResult = localAPI('AcceptOrder', [
                     'orderid'   => $orderId,
                     'sendemail' => false, // addInvoicePayment() already sent the payment confirmation
