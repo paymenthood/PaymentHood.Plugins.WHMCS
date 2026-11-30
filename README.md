@@ -25,10 +25,12 @@
 - **Duplicate Payment Prevention**: Intelligent handling of duplicate payment attempts
 
 ### Security & Reliability
+- **Admin-Only Connection**: Only a signed-in WHMCS administrator can connect the shop to a PaymentHood license, connect it to another one, or disconnect it; no public page can
 - **Webhook Authentication**: Bearer token validation for incoming webhooks, plus HMAC signature validation when a signing secret is stored
 - **Secure Credential Storage**: Encrypted storage of API credentials
 - **Comprehensive Logging**: Detailed module call logging for debugging
 - **Error Handling**: Graceful fallback mechanisms
+- **Failed Checkouts Reported**: When a customer cannot start a payment, or the list of payment methods does not load, the shop's administrators get a line in the activity log and a system email (once a day per invoice), as the customer may never tell them
 
 ---
 
@@ -47,10 +49,14 @@ PaymentHood.Plugins.WHMCS/
 │
 └── modules/
     ├── addons/
-    │   └── paymenthood/
-    │       ├── paymenthoodhandler.php                           # Core handler class (business logic)
-    │       └── templates/
-    │           └── manage-subscription.tpl                      # Customer-facing subscription UI
+    │   ├── paymenthood/
+    │   │   ├── paymenthoodhandler.php                           # Core handler class (business logic)
+    │   │   └── templates/
+    │   │       ├── connection-status.php                        # Which license is connected (admin pages)
+    │   │       └── manage-subscription.tpl                      # Customer-facing subscription UI
+    │   └── paymenthoodconnect/                                  # "PaymentHood Connection" addon module
+    │       ├── paymenthoodconnect.php                           # Admin page: connect, connect to another license, disconnect
+    │       └── paymenthoodconnection.php                        # The connect protocol and the stored connection
     │
     ├── gateways/
     │   ├── paymenthood.php                                      # Gateway configuration & entry point
@@ -68,18 +74,35 @@ PaymentHood.Plugins.WHMCS/
 
 ### Component Details
 
-#### 🔧 **Gateway Module** (`modules/gateways/paymenthood/paymenthood.php`)
+#### 🔧 **Gateway Module** (`modules/gateways/paymenthood.php`)
 The main gateway configuration file that defines:
 - Gateway metadata and display name
-- App ID and access token management for Sandbox and Live
-- Webhook token registration
+- The gateway settings page: sandbox mode, the checkout message, and which PaymentHood license is connected (read-only)
 - Payment link generation for invoices
+- Refunds
 
 **Key Functions:**
 - `paymenthood_config()` - Gateway configuration settings
 - `paymenthood_link()` - Generates payment button/link for invoices
-- `paymenthood_handleActivationReturn()` - Processes OAuth callback
-- `paymenthood_syncWebhookToken()` - Registers webhook endpoints with PaymentHood
+- `paymenthood_refund()` - Refunds a payment from the WHMCS admin area
+
+WHMCS loads this file on public pages too (the callback, the cart, an invoice), so nothing in it reads a request to connect or changes the stored connection.
+
+---
+
+#### 🔗 **Connection Addon** (`modules/addons/paymenthoodconnect/`)
+The **PaymentHood Connection** addon module is the admin page (**Addons → PaymentHood Connection**) where the shop is connected to a PaymentHood license, connected to another license, or disconnected. WHMCS opens an addon's admin page only for a signed-in administrator whose role was given access to it, and every action on the page is a form post that carries WHMCS's CSRF token.
+
+**How a connect works:**
+1. The admin presses **Connect PaymentHood**. The plugin makes a random state and a secret code verifier, keeps them in the admin's WHMCS session for 15 minutes, and sends the browser to `https://console.paymenthood.com/connect` with the SHA-256 of the verifier (the code challenge) and the address to come back to
+2. On PaymentHood's console the merchant signs in, chooses one of their licenses (or makes their first) and confirms
+3. The console sends the browser back with the license id and a code that lives one minute. The plugin checks the admin, the pending connect and its state, uses the pending connect up, and only then trades the code and the verifier for the license's two app keys, server to server (`POST /api/licenses/{licenseId}/connections`)
+4. The license id and name, both app ids, both keys and both webhook signing secrets are stored together, and only for a complete answer; each app is then told the webhook token (`PATCH /api/apps/{appId}`)
+
+**Key Functions:**
+- `paymenthoodconnect_output()` - The admin page and its three actions (connect, callback, disconnect)
+- `PaymentHoodConnection::storeConnection()` / `clearConnection()` - Stores or removes the connection in one database transaction
+- `PaymentHoodConnection::registerWebhook()` - Tells an app which token to send with its webhooks
 
 ---
 
@@ -150,7 +173,7 @@ Smarty template for subscription management:
 ## 🚀 Installation
 
 ### Prerequisites
-- WHMCS 8.0 or higher. Compatible with the latest WHMCS, 9.1 (tested on 9.1.0: activation, one-time payment and webhook signature verification)
+- WHMCS 8.0 or higher. Compatible with the latest WHMCS, 9.1 (version 1.3.0 was tested on 9.1.0: activation, one-time payment and webhook signature verification)
 - PHP 7.4 or higher (WHMCS 9.0 and later themselves require PHP 8.2 or higher)
 - cURL extension enabled
 - MySQL/MariaDB database
@@ -164,7 +187,10 @@ Smarty template for subscription management:
    /path/to/whmcs/includes/hooks/paymenthood-cron-hook.php
    /path/to/whmcs/includes/hooks/paymenthood-payment-profiles-hook.php
    /path/to/whmcs/modules/addons/paymenthood/paymenthoodhandler.php
+   /path/to/whmcs/modules/addons/paymenthood/templates/connection-status.php
    /path/to/whmcs/modules/addons/paymenthood/templates/manage-subscription.tpl
+   /path/to/whmcs/modules/addons/paymenthoodconnect/paymenthoodconnect.php
+   /path/to/whmcs/modules/addons/paymenthoodconnect/paymenthoodconnection.php
    /path/to/whmcs/modules/gateways/paymenthood.php
    /path/to/whmcs/modules/gateways/callback/paymenthood.php
    /path/to/whmcs/modules/gateways/paymenthood/get-payment-profiles.php
@@ -182,36 +208,52 @@ Smarty template for subscription management:
 3. Click on **All Payment Gateways** tab
 4. Find **PaymentHood** and click **Activate**
 
-### Step 3: PaymentHood Activation
-1. After activating, click the **Activate PaymentHood** button
-2. You'll be redirected to PaymentHood Console
-3. Sign in with your merchant credentials
-4. Grant authorization to the WHMCS app
-5. You'll be redirected back to WHMCS with confirmation
+### Step 3: Connect to PaymentHood
+1. Navigate to **System Settings → Addon Modules**, find **PaymentHood Connection** and click **Activate**
+2. Click **Configure** on it, tick your administrator role under **Access Control** and save. Only the roles ticked there can connect or disconnect the shop
+3. Open **Addons → PaymentHood Connection** (the PaymentHood gateway settings page links to it) and click **Connect PaymentHood**
+4. You'll be redirected to PaymentHood Console. Sign in with your merchant credentials
+5. Choose the license to connect this WHMCS to (or make your first) and confirm
+6. You'll be redirected back to WHMCS, where the page shows the license you are connected to
+
+Finish the connect within 15 minutes, in the browser you started it in. The address PaymentHood sends you back to is built from the WHMCS **System URL** and is always `https://` (except on `localhost`), so open the admin area through that address.
 
 ### Step 4: Verify Installation
-- Check **System Logs** for successful activation entries
-- Ensure "Account is activated" message appears in gateway settings
-- Test with a sample invoice in Sandbox or Live
+- **Addons → PaymentHood Connection** and the gateway settings page show "Connected to license", with the license ID, the live app ID and the sandbox app ID
+- **Utilities → Logs → Module Log** has a `connect_completed` entry for the module `paymenthood`
+- Test with a sample invoice. A shop connected for the first time starts in sandbox mode; untick **Use Sandbox Mode** in the gateway settings to take live payments
+
+### Upgrading from 1.3.x or earlier
+Upload all the new files over the old ones. A shop that an earlier version activated needs no reconnect: its app IDs, keys and webhook signing secrets stay where they were stored, so it keeps taking payments, in the sandbox or live mode it was in. The gateway does not need the addon to take payments.
+
+The **Activate PaymentHood** button is gone. To see the connection, connect to another license, fetch new keys or disconnect, activate the **PaymentHood Connection** addon as in Step 3. Until the shop is connected again its license is shown by its ID alone, because earlier versions did not store the license's name. Versions before 1.4.0 can no longer be connected, because PaymentHood no longer answers their activation.
 
 ---
 
 ## ⚙️ Configuration
 
+### Connection
+**Addons → PaymentHood Connection** shows which PaymentHood license this WHMCS is connected to (its name, the license ID, the live app ID and the sandbox app ID) and has two actions:
+- **Connect to another license**: runs the connect again. On PaymentHood's console you choose the license: the same one, to fetch its keys and webhook signing secrets anew, or another one, to move this WHMCS to it. A connect replaces the connection that was there before, whole
+- **Disconnect**: removes the stored license, both app IDs, both keys, both webhook signing secrets and the webhook token. PaymentHood then takes no payments until the shop is connected again
+
+Neither changes **Use Sandbox Mode**: a shop keeps the mode it had. Only a shop that is connected for the very first time starts in sandbox mode.
+
 ### Gateway Settings
-The gateway automatically configures after OAuth activation:
-- **App ID**: Your PaymentHood application identifier
-- **Access Token**: OAuth-generated bearer token
-- **Webhook Token**: Auto-generated for webhook authentication
-- **Webhook Signing Secret**: Received from PaymentHood at activation, one per app (sandbox and live). Stored with the app credentials, never shown back and never logged
+A connect stores, together and only when PaymentHood's answer is complete:
+- **License**: The license's ID and name
+- **App IDs**: Your live and your sandbox PaymentHood application identifiers
+- **Access Tokens**: One bearer token (API key) per app
+- **Webhook Token**: Auto-generated for webhook authentication, one per connected license. A connect to another license makes a new one
+- **Webhook Signing Secret**: Received from PaymentHood at the connect, one per app (sandbox and live). Stored with the app credentials, never shown back and never logged
 
 ### Webhook Configuration
-Webhooks are automatically registered during activation:
+Webhooks are automatically registered when the shop is connected:
 - **Endpoint**: `https://yourdomain.com/modules/gateways/callback/paymenthood.php`
 - **Authentication**: Bearer token (auto-generated), plus the HMAC signature when a signing secret is stored
 - **Events**: Payment state changes
 
-The signing secret is fetched only during activation. If the secret is rotated in PaymentHood, run **Activate PaymentHood** again so WHMCS picks up the new one; until then signed webhooks are refused with 401. Plugin installs that have not been re-activated since signing was introduced keep working on the Bearer token alone.
+The signing secret is fetched only during a connect. If the secret is rotated in PaymentHood, open **Addons → PaymentHood Connection**, click **Connect to another license** and choose the same license again, so WHMCS picks up the new one; until then signed webhooks are refused with 401. Plugin installs that have not been connected since signing was introduced keep working on the Bearer token alone.
 
 ### Cron Configuration
 Ensure WHMCS cron is running regularly:
@@ -255,10 +297,24 @@ All operations are logged via WHMCS's `logModuleCall()`:
 - `link called` - Payment button generation
 - `callback-status-check` - Webhook received
 - `processUnpaidInvoices` - Cron execution
-- `gateway activation return` - OAuth callback
+- `connect_started`, `connect_completed`, `connect_disconnected` - A connect was started or completed, or the shop was disconnected (with the admin, the license ID and the app IDs)
+- `connect_refused` - A connect or disconnect that did not go through, with its reason (`invalid_token`, `no_pending`, `pending_expired`, `state_mismatch`, `code_expired`, `code_refused`, `license_closed`, `incomplete_answer`, ...)
+
+The connect never logs the code, the code verifier, the state, a key, the webhook token, a signing secret or the address it was called with.
+
+### Plain-PHP Checks
+Five scripts check the parts that need no WHMCS and no network; each exits 1 when an expectation fails:
+```bash
+php tests/connect-check.php              # connecting, disconnecting, and what may be logged
+php tests/webhook-signature-check.php    # webhook signature verification
+php tests/captured-payment-check.php     # when a captured payment is recorded
+php tests/order-payload-check.php        # the order sent with a payment: categories PaymentHood accepts
+php tests/checkout-failure-check.php     # how a customer's failed checkout reaches the administrators
+```
 
 ### Testing Checklist
-- [ ] Gateway activation successful
+- [ ] Connection to a PaymentHood license successful
+- [ ] Connect to another license and Disconnect work
 - [ ] Manual payment creates hosted page
 - [ ] Webhook authentication works
 - [ ] Payment state updates invoice
@@ -277,6 +333,13 @@ All operations are logged via WHMCS's `logModuleCall()`:
 4. **XSS Protection**: All output is HTML-escaped
 5. **CSRF Protection**: WHMCS built-in token validation
 6. **Credential Storage**: Tokens stored in database, never logged
+7. **Admin-Only Connection**: Connecting, connecting to another license and disconnecting are actions of the PaymentHood Connection addon's admin page: a signed-in administrator whose role has access to it, by a form post with WHMCS's CSRF token. The gateway module, the callback and the hooks, which WHMCS also runs for visitors, cannot start or complete a connect
+
+### Connection Security
+- PaymentHood gives keys only for a code together with the secret (the code verifier) behind the challenge the code was made for, and that secret never leaves the WHMCS server except in the server-to-server call
+- The answer from PaymentHood's console is accepted only for the connect this admin started: a random state, kept in the admin's session, valid 15 minutes and used once
+- The address PaymentHood sends the admin back to is built from the WHMCS System URL and admin folder, never from request headers, and is `https://` except on `localhost`
+- An answer that lacks an app or a key stores nothing, so the keys of two licenses are never stored side by side
 
 ### Token Security
 - Access tokens never exposed to frontend
@@ -288,14 +351,19 @@ All operations are logged via WHMCS's `logModuleCall()`:
 
 ## 🐛 Troubleshooting
 
-### Issue: Activation Button Doesn't Work
-**Solution**: Check that your WHMCS system URL is correctly configured in **Setup → General Settings → General**.
+### Issue: Connecting Doesn't Work
+**Solutions**:
+1. **Addons → PaymentHood Connection** is missing or says access is denied: activate the **PaymentHood Connection** addon under **System Settings → Addon Modules** and tick your administrator role under its **Access Control**
+2. The **Connect PaymentHood** button is greyed out: activate the PaymentHood gateway first (**System Settings → Payment Gateways**)
+3. "No connect is waiting for this answer" after coming back from PaymentHood: start the connect from the page's button and finish it within 15 minutes in the same browser. Check that your WHMCS System URL (**System Settings → General Settings → General**) is the `https://` address you open the admin area with: PaymentHood sends you back to that address, and a different one has no session of yours
+4. "PaymentHood's code ran out": the code lives one minute; start the connect again
+5. Any other refusal is named, with its reason, in **Utilities → Logs → Module Log** as `connect_refused`
 
 ### Issue: Webhooks Not Received
 **Solutions**:
 1. Verify webhook URL is accessible externally
 2. Check firewall/security rules
-3. Ensure webhook token was registered during activation
+3. Ensure webhook token was registered during the connect (the connection page warns when it was not; connect again to the same license)
 4. Review module logs for authentication failures
 
 ### Issue: Duplicate Payment Errors
@@ -361,8 +429,19 @@ This plugin is proprietary software provided by PaymentHood. All rights reserved
 
 ## 🔄 Version History
 
-### Version 1.3.0 (Current)
-- New: webhook signature verification. When PaymentHood returns a webhook signing secret at activation, the callback checks the HMAC signature of every webhook and refuses an invalid one with HTTP 401 before touching the invoice. Without a stored secret only the Bearer token is checked, as before. Re-run **Activate PaymentHood** to fetch the secret.
+### Version 1.4.0 (Current)
+- Security: connecting the shop to PaymentHood is now an action of a signed-in WHMCS administrator only. Before, the activation could be completed by a request to a public page, with no administrator signed in. The **Activate PaymentHood** button and that handler are gone. Update to this version.
+- New: the **PaymentHood Connection** addon module (**Addons → PaymentHood Connection**). It shows which license is connected (name, license ID, live and sandbox app IDs), connects to another license and disconnects. Activate it under **System Settings → Addon Modules** and give your administrator role access.
+- New connect protocol: a state and a code verifier kept in the admin's session for 15 minutes, a return address built from the System URL (always `https://` except on `localhost`), and a server-to-server `POST /api/licenses/{licenseId}/connections` that shows the verifier. PaymentHood no longer answers the old activation, so earlier versions can no longer be connected.
+- Fix: a connect no longer switches sandbox mode on. Only a shop connected for the very first time starts in sandbox mode; a live shop that connects again stays live.
+- Fix: an incomplete answer from PaymentHood stores nothing. Before, a missing app kept the previous license's keys beside the new license ID.
+- Fix: a connect to another license makes a new webhook token instead of sending the previous license's token to the new license's apps.
+- Logging: the webhook token can no longer reach the module log through the app-status check (`refresh_app_inactive_state`) or a refused webhook's `Authorization` header.
+- Fix: Add Funds invoices can be paid. Their line went to PaymentHood with the category `Service`, which PaymentHood does not accept, so it refused every such payment and the customer saw its raw error. Every line is now `DigitalGoods`.
+- New: when a customer cannot start a payment, or the list of payment methods does not load, the shop's administrators get a line in the activity log (`PaymentHood could not start a payment for Invoice ID: N.` or `PaymentHood could not list the payment methods.`) and a system email with PaymentHood's answer, once a day per invoice. The customer sees a plain message instead of PaymentHood's answer.
+
+### Version 1.3.0
+- New: webhook signature verification. When PaymentHood returns a webhook signing secret at activation, the callback checks the HMAC signature of every webhook and refuses an invalid one with HTTP 401 before touching the invoice. Without a stored secret only the Bearer token is checked, as before. Re-run **Activate PaymentHood** to fetch the secret (from 1.4.0: connect again under **Addons → PaymentHood Connection**).
 - Fix: a captured payment is recorded once per transaction under a per-invoice lock, and is not recorded automatically for a Cancelled invoice, a different currency or an invalid amount; it is logged for admin review.
 - Logging: webhook signature results are logged (`callback_webhook_signature_checked`, `callback_webhook_signature_refused`); authorization codes, signing secrets and the webhook token are no longer written to the module log.
 

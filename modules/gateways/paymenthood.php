@@ -27,8 +27,9 @@ if (!defined('paymenthood_GATEWAY')) {
     define('paymenthood_GATEWAY', 'paymenthood');
 }
 
-// Handle activation return before any output
-paymenthood_handleActivationReturn();
+// Nothing runs when this file is loaded, and nothing in it reads a request to connect or changes the stored
+// connection: WHMCS loads a gateway module on public pages too (the callback, the cart, an invoice). Connecting is the
+// PaymentHood Connection addon's admin page (modules/addons/paymenthoodconnect).
 
 /**
  * Gateway module metadata (used by WHMCS module discovery/UI, including Apps & Integrations).
@@ -44,7 +45,7 @@ function paymenthood_MetaData()
 
 function paymenthood_config()
 {
-    // Get current activation status
+    // Whether this WHMCS is connected to a PaymentHood license
     $activated = Capsule::table('tblpaymentgateways')
         ->where('gateway', paymenthood_GATEWAY)
         ->where('setting', 'activated')
@@ -64,15 +65,15 @@ function paymenthood_config()
             'Value' => 'Accept payments through PaymentHood with support for multiple payment gateways, subscription management, and secure payment processing. Seamlessly integrate with your WHMCS billing system for automated invoice payments.'
         ],
         'activation' => [
-            'FriendlyName' => 'Activation',
+            'FriendlyName' => 'PaymentHood Connection',
             'Type' => 'system',
-            'Description' => paymenthood_getActivationLink($activated),
+            'Description' => paymenthood_getConnectionStatus(),
         ],
         'IsSandboxActivated' => [
             'FriendlyName' => 'Use Sandbox Mode',
             'Type' => 'yesno',
             'Description' => 'Enable to use sandbox credentials for testing. Disable to use live credentials for production.'
-                . ($activated == '1' ? '' : ' (Activate PaymentHood to apply this setting.)'),
+                . ($activated == '1' ? '' : ' (Connect PaymentHood to apply this setting.)'),
         ],
     ];
 
@@ -136,28 +137,25 @@ function paymenthood_getInactiveLicenseNotice(array $inactiveState)
     return $html;
 }
 
-function paymenthood_getActivationLink($activated)
+/**
+ * What the gateway's settings page says about the connection: which PaymentHood license this WHMCS is connected to,
+ * and the way to the page where it is connected, connected to another license or disconnected.
+ *
+ * It only reads. Showing the settings page starts no connect and makes no state: connecting is an action of the
+ * PaymentHood Connection addon's admin page, which WHMCS opens for a signed-in admin only.
+ */
+function paymenthood_getConnectionStatus()
 {
-    // Build return URL
-    $currentUrl = (isset($_SERVER['HTTPS']) && $_SERVER['HTTPS'] === 'on' ? "https" : "http")
-        . "://{$_SERVER['HTTP_HOST']}{$_SERVER['REQUEST_URI']}";
+    $connection = PaymentHoodHandler::getConnection();
 
-    $credentials = PaymentHoodHandler::getGatewayCredentials();
-    $licenseId = $credentials['licenseId'];
-
-    $paymenthoodUrl = PaymentHoodHandler::paymenthood_grantAuthorizationUrl()
-        . '?returnUrl=' . urlencode($currentUrl)
-        . '&licenseId=' . urlencode($licenseId)
-        . '&grantAuthorization=' . urlencode('true');
-
-    if ($activated == '1') {
-        return '<span style="color:#28a745;font-weight:bold;">✓ Account is activated</span>';
-    }
-
-    return '<a href="' . htmlspecialchars($paymenthoodUrl) . '" 
-                style="padding:8px 16px;background:#007bff;color:white;border-radius:4px;text-decoration:none;display:inline-block;">
-                Activate PaymentHood
-            </a>';
+    return PaymentHoodHandler::renderTemplate('connection-status', ['connection' => $connection, 'sandboxMode' => null])
+        . '<div style="margin-top:12px;">'
+        . '<a href="' . htmlspecialchars(PaymentHoodHandler::getConnectionPageUrl()) . '" data-testid="paymenthood-connection-page"
+                style="padding:8px 16px;background:#007bff;color:white;border-radius:4px;text-decoration:none;display:inline-block;">'
+        . ($connection['connected'] ? 'Connect to another license or disconnect' : 'Connect PaymentHood')
+        . '</a></div>'
+        . '<div style="margin-top:8px;">This opens <strong>Addons &gt; PaymentHood Connection</strong>. If WHMCS says that page is not available, '
+        . 'activate the <strong>PaymentHood Connection</strong> addon under System Settings &gt; Addon Modules and give your administrator role access to it.</div>';
 }
 
 function paymenthood_getManageSandboxGatewaysLink()
@@ -180,362 +178,6 @@ function paymenthood_getManageLiveGatewaysLink()
                 style="padding:8px 16px;background:#28a745;color:white;border-radius:4px;text-decoration:none;display:inline-block;">
                 Manage Live Gateways in PaymentHood Console
             </a>';
-}
-
-function paymenthood_handleActivationReturn()
-{
-    if (isset($_GET['licenseId']) && isset($_GET['authorizationCode'])) {
-        $licenseId = $_GET['licenseId'];
-        $authorizationCode = $_GET['authorizationCode'];
-
-        PaymentHoodHandler::safeLogModuleCall('gateway_activation_return', [
-            'licenseId' => $licenseId
-        ], []);
-
-        // Call PaymentHood API to get app credentials
-        $baseUrl = PaymentHoodHandler::paymenthood_getPaymentAppBaseUrl();
-        $url = $baseUrl . "/licenses/" . urlencode($licenseId);
-
-        $ch = curl_init($url);
-        curl_setopt($ch, CURLOPT_HTTPGET, true);
-        curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-        curl_setopt($ch, CURLOPT_HTTPHEADER, [
-            "Authorization: Bearer " . $authorizationCode,
-            "Content-Type: application/json"
-        ]);
-        $response = curl_exec($ch);
-        $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        curl_close($ch);
-
-        PaymentHoodHandler::safeLogModuleCall('gateway_activation_generate_token', [
-            'url' => $url
-        ], [
-            'httpCode' => $httpCode,
-            'responseLength' => strlen($response)
-        ]);
-
-        if ($httpCode == 200 && !empty($response)) {
-            // Parse JSON array response
-            $apps = json_decode($response, true);
-
-            if (!is_array($apps)) {
-                PaymentHoodHandler::safeLogModuleCall('gateway_activation_invalid_response', [
-                    'url' => $url
-                ], [
-                    'error' => 'Response is not a valid JSON array',
-                    'response' => $response
-                ]);
-                return;
-            }
-
-            PaymentHoodHandler::safeLogModuleCall('gateway_activation_apps_received', [
-                'count' => count($apps)
-            ], [
-                'apps' => paymenthood_redactApps($apps)
-            ]);
-
-            // Process each app (live and sandbox)
-            foreach ($apps as $app) {
-                $isSandbox = $app['isSandbox'] ?? false;
-                $appId = $app['appId'] ?? '';
-                $appAuthCode = $app['authorizationCode'] ?? '';
-
-                if (empty($appId) || empty($appAuthCode)) {
-                    PaymentHoodHandler::safeLogModuleCall('gateway_activation_missing_fields', [
-                        'isSandbox' => $isSandbox
-                    ], [
-                        'app' => paymenthood_redactApps([$app])[0]
-                    ]);
-                    continue;
-                }
-
-                // Webhook signing secret of this app. Stored per app because the live and the sandbox app have
-                // different secrets, and kept like the app token: not a config field, so never shown back. An app
-                // that returns none has signing off, so an old stored value is cleared rather than left to refuse
-                // that app's unsigned webhooks.
-                $signingSecret = paymenthood_readAppField($app, 'webhookSigningSecret');
-
-                // Save credentials with descriptive field names
-                if ($isSandbox) {
-                    paymenthood_saveGatewaySetting(paymenthood_GATEWAY, 'SandboxAppId', $appId);
-                    paymenthood_saveGatewaySetting(paymenthood_GATEWAY, 'SandboxAppToken', $appAuthCode);
-                    paymenthood_saveGatewaySetting(paymenthood_GATEWAY, 'SandboxWebhookSigningSecret', $signingSecret);
-                } else {
-                    paymenthood_saveGatewaySetting(paymenthood_GATEWAY, 'LiveAppId', $appId);
-                    paymenthood_saveGatewaySetting(paymenthood_GATEWAY, 'LiveAppToken', $appAuthCode);
-                    paymenthood_saveGatewaySetting(paymenthood_GATEWAY, 'LiveWebhookSigningSecret', $signingSecret);
-                }
-
-                PaymentHoodHandler::safeLogModuleCall('gateway_credentials_saved', [
-                    'appId' => $appId,
-                    'isSandbox' => $isSandbox
-                ], [
-                    'webhookSigningSecretStored' => $signingSecret !== '',
-                ]);
-
-                // Sync webhook for this app
-                paymenthood_syncWebhookToken($appId, $appAuthCode);
-            }
-
-            // Mark gateway as activated
-            paymenthood_saveGatewaySetting(paymenthood_GATEWAY, 'activated', '1');
-
-            // Set sandbox mode as default (on = checkbox checked)
-            paymenthood_saveGatewaySetting(paymenthood_GATEWAY, 'IsSandboxActivated', 'on');
-
-            // Store license Id
-            paymenthood_saveGatewaySetting(paymenthood_GATEWAY, 'licenseId', $licenseId);
-
-            // Renewal succeeded; clear any previously stored inactive-license notice.
-            PaymentHoodHandler::clearAppInactiveState();
-
-            // Create custom field for payment provider storage
-            paymenthood_createCustomFields();
-
-            // Redirect to clean URL (remove query parameters)
-            $cleanUrl = strtok($_SERVER['REQUEST_URI'], '?');
-            header("Location: " . $cleanUrl);
-            exit;
-        } else {
-            PaymentHoodHandler::safeLogModuleCall('gateway_activation_failed', [
-                'url' => $url
-            ], [
-                'httpCode' => $httpCode,
-                'response' => $response
-            ]);
-        }
-    }
-}
-
-/**
- * A string field of an app from the licenses response, matched by name ignoring case (the API may send
- * webhookSigningSecret or WebhookSigningSecret). Empty string when absent or not a string.
- */
-function paymenthood_readAppField(array $app, string $name): string
-{
-    foreach ($app as $key => $value) {
-        if (is_string($key) && strcasecmp($key, $name) === 0) {
-            return is_string($value) ? trim($value) : '';
-        }
-    }
-
-    return '';
-}
-
-/**
- * The apps from the licenses response with every secret replaced, safe to log. The authorization code and the
- * webhook signing secret are credentials and must never reach a log.
- */
-function paymenthood_redactApps(array $apps): array
-{
-    $secretFields = ['authorizationcode', 'webhooksigningsecret'];
-
-    foreach ($apps as $index => $app) {
-        if (!is_array($app)) {
-            continue;
-        }
-        foreach ($app as $key => $value) {
-            if (is_string($key) && in_array(strtolower($key), $secretFields, true)) {
-                $apps[$index][$key] = '[redacted]';
-            }
-        }
-    }
-
-    return $apps;
-}
-
-function paymenthood_saveCredentials($appId, $accessToken)
-{
-    try {
-        // Save App ID
-        paymenthood_saveGatewaySetting(paymenthood_GATEWAY, 'appId', $appId);
-
-        // Save Token
-        paymenthood_saveGatewaySetting(paymenthood_GATEWAY, 'token', $accessToken);
-
-        // Mark as activated
-        paymenthood_saveGatewaySetting(paymenthood_GATEWAY, 'activated', '1');
-
-        PaymentHoodHandler::safeLogModuleCall('gateway_credentials_saved', [
-            'appId' => $appId
-        ], []);
-    } catch (\Exception $e) {
-        PaymentHoodHandler::safeLogModuleCall('gateway_credentials_save_error', [
-            'appId' => $appId
-        ], [
-            'error' => $e->getMessage()
-        ]);
-    }
-}
-
-function paymenthood_syncWebhookToken($appId, $token)
-{
-    PaymentHoodHandler::safeLogModuleCall('gateway_webhook_registration_start', [
-        'appId' => $appId
-    ], []);
-
-    // Get or create webhook token
-    $credentials = PaymentHoodHandler::getGatewayCredentials();
-    $webhookToken = $credentials['webhookToken'] ?? null;
-
-    if (!$webhookToken) {
-        // Create token if missing
-        $webhookToken = bin2hex(random_bytes(32));
-        paymenthood_saveGatewaySetting(paymenthood_GATEWAY, 'webhookToken', $webhookToken);
-    }
-
-    $payload = [
-        "webhookAuthorizationHeaderScheme" => ["value" => "Bearer"],
-        "webhookAuthorizationHeaderParameter" => ["value" => $webhookToken],
-    ];
-
-    $headers = [
-        "Authorization: Bearer {$token}",
-        "Content-Type: application/json",
-        "Accept: text/plain"
-    ];
-
-    $baseUrl = PaymentHoodHandler::paymenthood_getPaymentAppBaseUrl();
-    $url = $baseUrl . "/apps/{$appId}";
-
-    $ch = curl_init($url);
-    curl_setopt_array($ch, [
-        CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_CUSTOMREQUEST => 'PATCH',
-        CURLOPT_POSTFIELDS => json_encode($payload),
-        CURLOPT_HTTPHEADER => $headers,
-    ]);
-    $response = curl_exec($ch);
-    $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    $curlError = curl_error($ch);
-    curl_close($ch);
-
-    // The webhook secret is a credential, so keep it out of the log.
-    $loggedPayload = $payload;
-    $loggedPayload['webhookAuthorizationHeaderParameter']['value'] = '[redacted]';
-
-    $success = $httpCode >= 200 && $httpCode < 300;
-
-    $result = [
-        'httpCode' => $httpCode,
-        'success' => $success,
-        'curlError' => $curlError,
-    ];
-
-    // A successful reply is just the app's settings and is not worth logging. A failed one says why, so keep it.
-    // PaymentHood echoes the webhook token back in the app settings, so blank it before logging.
-    if (!$success && is_string($response)) {
-        $result['responseBody'] = substr(
-            preg_replace('/("webhookAuthorizationHeaderParameter"\s*:\s*")[^"]*(")/i', '$1[redacted]$2', $response),
-            0,
-            2000
-        );
-    }
-
-    PaymentHoodHandler::safeLogModuleCall('gateway_webhook_registration_completed', [
-        'appId' => $appId,
-        'url' => $url,
-        'payload' => $loggedPayload
-    ], $result);
-
-    return $success;
-}
-
-function paymenthood_saveGatewaySetting($gateway, $setting, $value)
-{
-    try {
-        Capsule::connection()->transaction(function () use ($gateway, $setting, $value) {
-            $rows = Capsule::table('tblpaymentgateways')
-                ->where('gateway', $gateway)
-                ->whereRaw("TRIM(LOWER(setting)) = ?", [strtolower($setting)])
-                ->orderBy('id', 'desc')
-                ->get();
-
-            $keepId = null;
-            foreach ($rows as $row) {
-                if ($keepId === null) {
-                    $keepId = $row->id;
-                } else {
-                    Capsule::table('tblpaymentgateways')->where('id', $row->id)->delete();
-                }
-            }
-
-            if ($keepId !== null) {
-                Capsule::table('tblpaymentgateways')->where('id', $keepId)->update(['value' => $value]);
-            } else {
-                Capsule::table('tblpaymentgateways')->insert([
-                    'gateway' => $gateway,
-                    'setting' => $setting,
-                    'value' => $value,
-                ]);
-            }
-        });
-    } catch (\Throwable $e) {
-        PaymentHoodHandler::safeLogModuleCall('gateway_save_setting_error', [
-            'gateway' => $gateway,
-            'setting' => $setting
-        ], [
-            'error' => $e->getMessage()
-        ]);
-    }
-}
-
-function paymenthood_createCustomFields()
-{
-    try {
-        $now = date('Y-m-d H:i:s');
-
-        $fields = [
-            [
-                'fieldname' => 'paymenthood_provider',
-                'description' => 'PaymentHood Payment Provider',
-            ],
-            [
-                'fieldname' => 'paymenthood_app_id',
-                'description' => 'PaymentHood App ID',
-            ],
-            [
-                'fieldname' => 'paymenthood_payment_id',
-                'description' => 'PaymentHood Payment ID',
-            ],
-        ];
-
-        foreach ($fields as $field) {
-            $fieldName = $field['fieldname'];
-            $exists = Capsule::table('tblcustomfields')
-                ->where('type', 'invoice')
-                ->where('fieldname', $fieldName)
-                ->exists();
-
-            if ($exists) {
-                continue;
-            }
-
-            Capsule::table('tblcustomfields')->insert([
-                'type' => 'invoice',
-                'fieldname' => $fieldName,
-                'fieldtype' => 'text',
-                'description' => $field['description'],
-                'fieldoptions' => '',
-                'regexpr' => '',
-                'adminonly' => 'on',
-                'required' => '',
-                'showorder' => 'on',
-                'showinvoice' => '',
-                'sortorder' => 0,
-                'created_at' => $now,
-                'updated_at' => $now,
-            ]);
-
-            PaymentHoodHandler::safeLogModuleCall('gateway_custom_field_created', [
-                'fieldname' => $fieldName,
-            ], []);
-        }
-    } catch (\Throwable $e) {
-        PaymentHoodHandler::safeLogModuleCall('gateway_custom_field_error', [], [
-            'error' => $e->getMessage()
-        ]);
-    }
 }
 
 function paymenthood_link($params)

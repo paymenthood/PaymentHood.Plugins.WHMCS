@@ -5,7 +5,7 @@ against a **local WHMCS install (XAMPP/WAMP/local PHP)** using the **real
 PaymentHood sandbox**:
 
 1. **Install** the plugin files into your WHMCS root.
-2. **Setup** — activate the gateway and complete OAuth against the PaymentHood Console.
+2. **Setup** — activate the gateway and its connection addon, and connect WHMCS to a license on the PaymentHood Console.
 3. **Buy** — a customer adds a test product, checks out with PaymentHood.
 4. **Pay** — on the real PaymentHood hosted checkout (sandbox card).
 5. **Validate** — back in the shop, assert the invoice is **Paid** and the order is **Active**.
@@ -19,8 +19,12 @@ PaymentHood sandbox**:
   - A **client account** to shop with (or let the suite register one).
   - WHMCS admin credentials.
 - **Node.js 18+**.
-- A **PaymentHood merchant sandbox** account (for OAuth activation + test payments).
+- A **PaymentHood merchant sandbox** account (for connecting to a license + test payments).
 
+> The connect sends the browser back to the address WHMCS has as its *System URL*,
+> so `WHMCS_BASE_URL` must be that same address: `http://localhost/...` (or
+> `http://127.0.0.1/...`) works as it is, any other host has to be `https://`.
+>
 > The PaymentHood callback needs to be reachable. On localhost the **browser
 > return (GET)** works fine and marks the invoice Paid. The server-to-server
 > **webhook (POST)** requires a publicly reachable URL — if you want webhooks too,
@@ -51,15 +55,23 @@ npm run deploy          # copies includes/ and modules/ into WHMCS_ROOT
 This mirrors the manual "upload all files preserving structure" step from the
 plugin README. It merges into your WHMCS install without touching other modules.
 
-## 3. Run setup (activate gateway)
+## 3. Run setup (activate gateway, connect to a license)
 
 ```bash
 npm run test:setup
 ```
 
-Logs into WHMCS admin, activates the PaymentHood module, then drives the OAuth
-handshake on the PaymentHood Console (sandbox) until the gateway shows
-**"Account is activated"**.
+Logs into WHMCS admin, activates the PaymentHood gateway module and the
+**PaymentHood Connection** addon (with access for the Full Administrator role),
+then presses **Connect PaymentHood** on the addon's page and drives the
+PaymentHood Console (sandbox): sign in, choose the license, confirm. It ends when
+the page shows **"Connected to license"** with the license id and both app ids.
+
+Which license is chosen: `PH_LICENSE_ID` picks one of the merchant's licenses,
+`PH_NEW_LICENSE_NAME` makes a new one; with both blank the console's own choice
+stands (the merchant's newest license, or a first license when they have none).
+A shop connected for the first time uses the license's **sandbox** app, which is
+what the purchase flow below pays with.
 
 ## 4. Run the purchase flow
 
@@ -93,13 +105,13 @@ e2e/
 ├── fixtures/config.ts          # typed env config (cfg.*)
 ├── utils/db.ts                 # optional MySQL assertions (invoice/order/gateway)
 ├── pages/
-│   ├── AdminPage.ts                 # admin login, module activation, order lookup
-│   ├── GatewayActivationPage.ts     # OAuth against PaymentHood Console (external)
+│   ├── AdminPage.ts                 # admin login, gateway + addon activation, order lookup
+│   ├── GatewayActivationPage.ts     # connect to a license on PaymentHood Console (external)
 │   ├── StorefrontPage.ts            # client auth, cart, checkout
 │   ├── PaymentHoodCheckoutPage.ts   # hosted checkout / sandbox card (external)
 │   └── InvoicePage.ts               # return handling + Paid assertion
 └── tests/
-    ├── 01-setup.spec.ts        # install + activate
+    ├── 01-setup.spec.ts        # install + activate + connect
     └── 02-purchase.spec.ts     # buy + validate
 ```
 
@@ -108,10 +120,19 @@ e2e/
 ## Adjusting selectors (important)
 
 Two parts of the flow live on **external PaymentHood pages** that are not in this
-repo, so their selectors are best-effort and intentionally generic:
+repo:
 
-- `pages/GatewayActivationPage.ts` — the PaymentHood **Console** login + grant screen.
-- `pages/PaymentHoodCheckoutPage.ts` — the **hosted checkout** card form / pay button.
+- `pages/GatewayActivationPage.ts` — the PaymentHood **Console**. Its connect page
+  (`/connect`) has stable test ids, which the page object uses:
+  `connect-license-{licenseId}`, `connect-license-new`, `connect-new-license-name`,
+  `connect-submit`, `connect-cancel`. Its sign-in form has none, so those selectors
+  are best-effort and intentionally generic.
+- `pages/PaymentHoodCheckoutPage.ts` — the **hosted checkout** card form / pay
+  button, best-effort and intentionally generic.
+
+The plugin's own connection page has test ids too (`paymenthood-connect`,
+`paymenthood-disconnect`, `paymenthood-connected`, `paymenthood-license-id`,
+`paymenthood-live-app-id`, `paymenthood-sandbox-app-id`, `paymenthood-notice`).
 
 WHMCS-side selectors (admin, storefront, checkout) target the default
 `twenty-one`/`six` themes and may need tweaks for custom themes.

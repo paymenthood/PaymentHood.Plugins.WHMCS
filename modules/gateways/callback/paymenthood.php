@@ -280,7 +280,7 @@ function paymenthood_enforceWebhookSignature(string $referenceId, ?string $rawBo
             'referenceId' => $referenceId,
         ], [
             'result' => 'skipped',
-            '_note'  => 'No webhook signing secret is stored for the active app, so only the Bearer token was checked. Run Activate PaymentHood again to fetch it.',
+            '_note'  => 'No webhook signing secret is stored for the active app, so only the Bearer token was checked. Connect again under Addons > PaymentHood Connection (the same license) to fetch it.',
         ]);
         return;
     }
@@ -350,9 +350,12 @@ function processPaymenthoodCallback(string $referenceId, bool $validateAuthoriza
 
         // Determine the exact failure reason without exposing actual token values.
         if (!$hasBearer) {
+            // Only a scheme that is a plain word is named. The start of the header is not logged as it came: a sender
+            // that writes "bearer <token>", or the token with no scheme at all, would put the token in the log.
             $failReason = $authHeader === ''
                 ? 'Authorization header is missing entirely (checked HTTP_AUTHORIZATION, REDIRECT_HTTP_AUTHORIZATION, apache_request_headers)'
-                : 'Authorization header present but does not start with "Bearer " (scheme: ' . substr($authHeader, 0, min(20, strlen($authHeader))) . '...)';
+                : 'Authorization header present but does not start with "Bearer " (scheme: '
+                    . (preg_match('/\A([A-Za-z]{1,20}) /', $authHeader, $schemeMatch) === 1 ? $schemeMatch[1] : 'not a scheme word') . ')';
         } elseif (strlen($incomingToken) !== strlen($webhookToken)) {
             $failReason = 'Token length mismatch — incoming ' . strlen($incomingToken) . ' chars vs configured ' . strlen($webhookToken) . ' chars';
         } else {

@@ -26,7 +26,14 @@ class PaymentHoodAppInactiveException extends \RuntimeException
 class PaymentHoodHandler
 {
     const PAYMENTHOOD_GATEWAY = 'paymenthood';
-    private const APP_INACTIVE_EXCEPTION_NAME = 'Paymenting.Service.Exceptions.AppInactiveException';
+
+    /**
+     * The addon module whose admin page connects this WHMCS to a PaymentHood license. Not "paymenthood": an addon and
+     * a gateway of one name would both declare paymenthood_config().
+     */
+    const CONNECT_ADDON_MODULE = 'paymenthoodconnect';
+
+    private const APP_INACTIVE_EXCEPTION_NAME = 'PaymentHood.Services.Exceptions.AppInactiveException';
     private const APP_INACTIVE_CUSTOMER_MESSAGE = 'Payment service is temporarily unavailable. Please contact the administrator.';
     private const APP_INACTIVE_FLAG_SETTING = 'AppInactiveDetected';
     private const APP_INACTIVE_APP_ID_SETTING = 'AppInactiveAppId';
@@ -298,16 +305,6 @@ class PaymentHoodHandler
                         $lastTaxedIdx = count($builtItems);
                     }
 
-                    // Category mapping (PaymentProviderCustomerOrderItemCategory).
-                    $typeLower = strtolower($type);
-                    if (in_array($typeLower, ['domain', 'hosting', 'addon', 'upgrade'], true)) {
-                        $category = 'DigitalGoods';
-                    } elseif ($typeLower === 'addfunds') {
-                        $category = 'Service';
-                    } else {
-                        $category = 'DigitalGoods'; // safest default for WHMCS
-                    }
-
                     $item = [
                         'name' => ($desc !== '' ? $desc : ($type !== '' ? $type : 'Item')),
                         'description' => '',
@@ -315,7 +312,9 @@ class PaymentHoodHandler
                         'quantity' => 1,
                         'tax' => $taxForItem,
                         'sku' => ($type !== '' && $relid > 0) ? ($type . ':' . $relid) : '',
-                        'category' => $category,
+                        // PaymentHood takes only DigitalGoods or PhysicalGoods and refuses the whole payment for any
+                        // other name; everything WHMCS bills, Add Funds credit included, is digital.
+                        'category' => 'DigitalGoods',
                     ];
 
                     if ($currency !== '') {
@@ -405,6 +404,35 @@ class PaymentHoodHandler
         } catch (\Throwable $e) {
             return null;
         }
+    }
+
+    /**
+     * The connection to a PaymentHood license as the admin pages show it: the license's name and the ids, never a key,
+     * a token or a secret. Read-only. A license is connected, changed and removed only by the PaymentHood Connection
+     * addon's admin page (modules/addons/paymenthoodconnect), never from here.
+     *
+     * @return array{connected: bool, licenseId: string, licenseName: string, liveAppId: string, sandboxAppId: string}
+     */
+    public static function getConnection(): array
+    {
+        $read = function (string $setting): string {
+            $value = self::getGatewaySetting($setting);
+            return is_string($value) ? trim($value) : '';
+        };
+
+        return [
+            'connected' => $read('activated') === '1',
+            'licenseId' => $read('licenseId'),
+            'licenseName' => $read('licenseName'),
+            'liveAppId' => $read('LiveAppId'),
+            'sandboxAppId' => $read('SandboxAppId'),
+        ];
+    }
+
+    /** The PaymentHood Connection addon's page, as a link from another page of the WHMCS admin area. */
+    public static function getConnectionPageUrl(): string
+    {
+        return 'addonmodules.php?module=' . self::CONNECT_ADDON_MODULE;
     }
 
     public static function saveGatewaySetting(string $setting, $value): void
@@ -513,13 +541,15 @@ class PaymentHoodHandler
         $curlError = curl_error($ch);
         curl_close($ch);
 
+        // The answer is the app's settings, and PaymentHood puts the webhook token in them: it is blanked before the
+        // answer is cut, so that a cut through the middle of the token cannot leave part of it in the log.
         self::safeLogModuleCall('refresh_app_inactive_state', [
             'appId' => $appId,
             'url' => $url,
         ], [
             'httpCode' => $httpCode,
             'curlError' => $curlError !== '' ? $curlError : null,
-            'responseSnippet' => is_string($response) ? substr($response, 0, 500) : null,
+            'responseSnippet' => is_string($response) ? substr(self::redactSecrets($response), 0, 500) : null,
         ]);
 
         if ($response !== false && self::isAppInactiveError($response)) {
@@ -688,7 +718,7 @@ class PaymentHoodHandler
      * when the gateway is not activated. So we must not call getGatewayVariables()
      * unless this returns true.
      */
-    private static function isWhmcsGatewayActivated(): bool
+    public static function isWhmcsGatewayActivated(): bool
     {
         try {
             $type = Capsule::table('tblpaymentgateways')
@@ -786,6 +816,57 @@ class PaymentHoodHandler
         ob_start();
         include $templatePath;
         return (string) ob_get_clean();
+    }
+
+    /**
+     * A PaymentHood API answer with every credential in it blanked, safe to cut and log: an app's webhook token
+     * (webhookAuthorizationHeaderParameter), its key (authorizationCode), its webhook signing secret and a connect's
+     * code verifier. Pure (no I/O), so it can be tested outside WHMCS.
+     *
+     * Blank first, cut afterwards: a value that is cut in half no longer looks like the field this replaces.
+     */
+    public static function redactSecrets(string $text): string
+    {
+        $redacted = preg_replace(
+            '/("(?:webhookAuthorizationHeaderParameter|authorizationCode|webhookSigningSecret|codeVerifier)"\s*:\s*)"(?:[^"\\\\]|\\\\.)*"/i',
+            '$1"[redacted]"',
+            $text
+        );
+
+        // preg_replace() gives null when it could not finish; the unblanked text must not be logged in its place.
+        return is_string($redacted) ? $redacted : '[not logged: the answer could not be checked for credentials]';
+    }
+
+    /**
+     * A customer could not pay (invoice 0: the list of payment methods did not load). The shop's admins hear of it in
+     * the activity log and by email, as the customer may never tell them. Once a day per invoice, however often the
+     * customer retries; the module log keeps every failure.
+     */
+    public static function reportCheckoutFailure(int $invoiceId, string $error): void
+    {
+        // The period ends the number, so a report of invoice 69 never counts as one of invoice 6973.
+        $subject = $invoiceId > 0
+            ? "PaymentHood could not start a payment for Invoice ID: {$invoiceId}."
+            : 'PaymentHood could not list the payment methods.';
+
+        try {
+            // WHMCS may append " - User ID: N" to an activity line, so only its start is compared.
+            $reportedToday = Capsule::table('tblactivitylog')
+                ->where('description', 'like', $subject . '%')
+                ->where('date', '>=', date('Y-m-d H:i:s', time() - 86400))
+                ->exists();
+            if ($reportedToday) {
+                return;
+            }
+
+            logActivity($subject);
+            sendAdminNotification('system', $subject,
+                '<p>' . htmlspecialchars($subject) . ' The customer may not be able to pay.</p>'
+                . '<p>PaymentHood answered:</p><pre>' . htmlspecialchars(substr($error, 0, 2000)) . '</pre>');
+        } catch (\Throwable $e) {
+            // The customer's page must still render; the failure to report is logged instead.
+            self::safeLogModuleCall('checkout_failure_report_failed', ['invoiceId' => $invoiceId], ['error' => $e->getMessage()]);
+        }
     }
 
     /**
@@ -1446,6 +1527,8 @@ class PaymentHoodHandler
             $isSandbox = self::isSandboxModeEnabled();
             $sandboxNotice = $isSandbox ? self::renderTemplate('sandbox-notice') : '';
 
+            self::reportCheckoutFailure((int) ($params['invoiceid'] ?? 0), $ex->getMessage());
+
             if ($ex instanceof PaymentHoodAppInactiveException || self::isAppInactiveError($ex)) {
                 $inactiveAppId = $ex instanceof PaymentHoodAppInactiveException
                     ? $ex->getAppId()
@@ -1454,7 +1537,10 @@ class PaymentHoodHandler
                 return $sandboxNotice . self::renderAppInactiveError($inactiveAppId, self::extractAppInactiveErrorMessage($ex));
             }
 
-            return $sandboxNotice . self::renderTemplate('error-general', ['errorMessage' => $ex->getMessage()]);
+            // PaymentHood's own answer goes to the shop's admins, never to the customer.
+            return $sandboxNotice . self::renderTemplate('error-general', [
+                'errorMessage' => 'We could not start your payment. Please try again later, or contact us if it keeps failing.',
+            ]);
         }
     }
 
@@ -2173,11 +2259,6 @@ class PaymentHoodHandler
     public static function paymenthood_getPaymentAppBaseUrl(): string
     {
         return rtrim('https://appapi.paymenthood.com/api/', '/');
-    }
-
-    public static function paymenthood_grantAuthorizationUrl(): string
-    {
-        return self::paymenthood_ConsoleUrl() . '/auth/signin';
     }
 
     public static function paymenthood_getPaymentBaseUrl(): string

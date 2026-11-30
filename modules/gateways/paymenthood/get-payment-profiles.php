@@ -104,6 +104,11 @@ if (!ob_get_level()) {
  * Emit a JSON response and end.
  */
 $paymenthoodRespond = function (int $statusCode, array $payload): void {
+    // A list that failed to load leaves the customer nothing to pay with. Before WHMCS has loaded, error_log has it.
+    if ($statusCode >= 400 && ($_SERVER['REQUEST_METHOD'] ?? 'GET') !== 'POST' && class_exists('PaymentHoodHandler', false)) {
+        PaymentHoodHandler::reportCheckoutFailure(0, (string) json_encode($payload));
+    }
+
     // Many servers replace/strip 4xx/5xx bodies. Always return 200 and carry the real status in JSON.
     $payload['httpStatus'] = $statusCode;
 
