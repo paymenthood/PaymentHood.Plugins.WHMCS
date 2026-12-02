@@ -19,10 +19,6 @@ if (!function_exists('paymenthoodHasExistingInvoicePayment')) {
             return false;
         }
 
-        if (!empty($_SESSION['paymenthood_redirect_' . $invoiceId])) {
-            return true;
-        }
-
         try {
             $credentials = PaymentHoodHandler::getGatewayCredentials();
             $phAppId = $credentials['appId'] ?? '';

@@ -6,12 +6,12 @@ if (!defined("WHMCS")) {
 }
 
 /**
- * Connects this WHMCS to a PaymentHood license, and stores and removes that connection.
+ * Connects this WHMCS to a PaymentHood project, and stores and removes that connection.
  *
  * The protocol is the same in every PaymentHood plugin. An admin starts a connect, which makes a state and a code
  * verifier and keeps them, as the pending connect, in that admin's WHMCS session for 15 minutes. The admin chooses a
- * license on PaymentHood's console, which sends the browser back with the license id and a code that lives a minute.
- * The code is traded for a key of each of the license's two apps in a server-to-server call that also shows the
+ * project on PaymentHood's console, which sends the browser back with the project id and a code that lives a minute.
+ * The code is traded for a key of each of the project's two apps in a server-to-server call that also shows the
  * verifier, so a code that was not made for this shop's own connect gets nothing.
  *
  * Only the admin addon module (paymenthoodconnect.php, beside this file) loads this class. The gateway module, the
@@ -31,8 +31,8 @@ class PaymentHoodConnection
      * together at a disconnect. None of them is a field of the gateway's settings form, so WHMCS never prints one.
      */
     const CONNECTION_SETTINGS = [
-        'licenseId',
-        'licenseName',
+        'projectId',
+        'projectName',
         'LiveAppId',
         'LiveAppToken',
         'LiveWebhookSigningSecret',
@@ -100,7 +100,7 @@ class PaymentHoodConnection
     }
 
     /** @param mixed $value */
-    public static function isLicenseId($value): bool
+    public static function isProjectId($value): bool
     {
         return is_string($value)
             && preg_match('/\A[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}\z/', $value) === 1;
@@ -169,7 +169,7 @@ class PaymentHoodConnection
             . '&paymenthood_action=callback&paymenthood_state=' . $state;
     }
 
-    /** The address on PaymentHood's console where the admin chooses the license. */
+    /** The address on PaymentHood's console where the admin chooses the project. */
     public static function buildConsoleConnectUrl(string $returnUrl, string $codeChallenge): string
     {
         return PaymentHoodHandler::paymenthood_ConsoleUrl() . '/connect?returnUrl=' . rawurlencode($returnUrl)
@@ -183,22 +183,22 @@ class PaymentHoodConnection
     }
 
     /**
-     * The connection in a 200 answer of POST /api/licenses/{licenseId}/connections, or null when the answer is not
-     * complete. A complete answer names the license that was asked for and holds exactly one live and one sandbox app,
-     * each with an app id and a key. Nothing is taken from an answer that is not complete, so the apps of two licenses
+     * The connection in a 200 answer of POST /api/projects/{projectId}/connections, or null when the answer is not
+     * complete. A complete answer names the project that was asked for and holds exactly one live and one sandbox app,
+     * each with an app id and a key. Nothing is taken from an answer that is not complete, so the apps of two projects
      * can never end up stored side by side.
      *
      * @param mixed $answer The decoded JSON of the answer.
-     * @return array{licenseId: string, licenseName: string, live: array{appId: string, token: string, signingSecret: string}, sandbox: array{appId: string, token: string, signingSecret: string}}|null
+     * @return array{projectId: string, projectName: string, live: array{appId: string, token: string, signingSecret: string}, sandbox: array{appId: string, token: string, signingSecret: string}}|null
      */
-    public static function parseConnection($answer, string $licenseId): ?array
+    public static function parseConnection($answer, string $projectId): ?array
     {
         if (!is_array($answer)) {
             return null;
         }
 
-        $answerLicenseId = self::readField($answer, 'licenseId');
-        if (!self::isLicenseId($answerLicenseId) || strcasecmp($answerLicenseId, $licenseId) !== 0) {
+        $answerProjectId = self::readField($answer, 'projectId');
+        if (!self::isProjectId($answerProjectId) || strcasecmp($answerProjectId, $projectId) !== 0) {
             return null;
         }
 
@@ -240,11 +240,11 @@ class PaymentHoodConnection
             return null;
         }
 
-        $licenseName = self::readField($answer, 'licenseName');
+        $projectName = self::readField($answer, 'projectName');
 
         return [
-            'licenseId' => strtolower($answerLicenseId),
-            'licenseName' => is_string($licenseName) ? trim($licenseName) : '',
+            'projectId' => strtolower($answerProjectId),
+            'projectName' => is_string($projectName) ? trim($projectName) : '',
             'live' => $found['live'],
             'sandbox' => $found['sandbox'],
         ];
@@ -252,7 +252,7 @@ class PaymentHoodConnection
 
     /**
      * Why a connect was refused, as the notice to show: the code ran out (401), was not made for this connect or is of
-     * another license (403), the license is closed (400 with a LicenseClosedException), or anything else.
+     * another project (403), the project is closed (400 with a ProjectClosedException), or anything else.
      */
     public static function failureNotice(int $httpCode, string $body): string
     {
@@ -262,30 +262,30 @@ class PaymentHoodConnection
         if ($httpCode === 403) {
             return 'code_refused';
         }
-        if ($httpCode === 400 && stripos($body, 'LicenseClosedException') !== false) {
-            return 'license_closed';
+        if ($httpCode === 400 && stripos($body, 'ProjectClosedException') !== false) {
+            return 'project_closed';
         }
 
         return 'connect_failed';
     }
 
     /**
-     * Whether the stored webhook token may go on being used. One token is shared by a license's two apps and by
-     * nothing else: a connect to the license that is already connected keeps it (its apps know it already), and a
-     * connect to any other license gets a new one, so that no license's apps are sent the token of another's.
+     * Whether the stored webhook token may go on being used. One token is shared by a project's two apps and by
+     * nothing else: a connect to the project that is already connected keeps it (its apps know it already), and a
+     * connect to any other project gets a new one, so that no project's apps are sent the token of another's.
      *
-     * @param mixed $storedLicenseId
+     * @param mixed $storedProjectId
      * @param mixed $storedWebhookToken
      */
-    public static function canKeepWebhookToken($storedLicenseId, $storedWebhookToken, string $licenseId): bool
+    public static function canKeepWebhookToken($storedProjectId, $storedWebhookToken, string $projectId): bool
     {
-        return is_string($storedLicenseId) && is_string($storedWebhookToken)
+        return is_string($storedProjectId) && is_string($storedWebhookToken)
             && trim($storedWebhookToken) !== ''
-            && strcasecmp(trim($storedLicenseId), $licenseId) === 0;
+            && strcasecmp(trim($storedProjectId), $projectId) === 0;
     }
 
     /**
-     * A field of an API answer, matched by name ignoring case (the API may send licenseId or LicenseId).
+     * A field of an API answer, matched by name ignoring case (the API may send projectId or ProjectId).
      *
      * @return mixed Null when the field is absent.
      */
@@ -398,9 +398,9 @@ class PaymentHoodConnection
      * @param callable|null $send Replaces the HTTP call in the plain-PHP checks (tests/connect-check.php).
      * @return array{httpCode: int, body: string, error: string}
      */
-    public static function requestConnection(string $licenseId, string $authorizationCode, string $codeVerifier, ?callable $send = null): array
+    public static function requestConnection(string $projectId, string $authorizationCode, string $codeVerifier, ?callable $send = null): array
     {
-        $url = PaymentHoodHandler::paymenthood_getPaymentAppBaseUrl() . '/licenses/' . rawurlencode($licenseId) . '/connections';
+        $url = PaymentHoodHandler::paymenthood_getPaymentAppBaseUrl() . '/projects/' . rawurlencode($projectId) . '/connections';
 
         return self::send($send, 'POST', $url, [
             'Authorization: Bearer ' . $authorizationCode,
@@ -500,11 +500,11 @@ class PaymentHoodConnection
     // ── The stored connection (tblpaymentgateways) ──────────────────────
 
     /**
-     * Stores a connection: the license, both apps with their keys and signing secrets, and the webhook token, in one
+     * Stores a connection: the project, both apps with their keys and signing secrets, and the webhook token, in one
      * database transaction, so that all of it is stored or none of it.
      *
      * Two things are decided here, from what was stored before:
-     * - the webhook token is kept only for the license that is already connected (see canKeepWebhookToken());
+     * - the webhook token is kept only for the project that is already connected (see canKeepWebhookToken());
      * - sandbox mode is switched on only at a shop's very first connect, the default a shop always started with. A
      *   shop that was connected before keeps the mode it has.
      *
@@ -521,15 +521,15 @@ class PaymentHoodConnection
 
             $storedWebhookToken = self::readSetting('webhookToken');
             $keepWebhookToken = self::canKeepWebhookToken(
-                self::readSetting('licenseId'),
+                self::readSetting('projectId'),
                 $storedWebhookToken,
-                $connection['licenseId']
+                $connection['projectId']
             );
             $webhookToken = $keepWebhookToken ? trim((string) $storedWebhookToken) : bin2hex(random_bytes(32));
 
             $settings = [
-                'licenseId' => $connection['licenseId'],
-                'licenseName' => $connection['licenseName'],
+                'projectId' => $connection['projectId'],
+                'projectName' => $connection['projectName'],
                 'LiveAppId' => $connection['live']['appId'],
                 'LiveAppToken' => $connection['live']['token'],
                 'LiveWebhookSigningSecret' => $connection['live']['signingSecret'],
@@ -541,7 +541,7 @@ class PaymentHoodConnection
 
             // The old connection goes whole before the new one comes, and the shop counts as connected only when all
             // of it is there. A transaction makes this one step; on tables without transactions (MyISAM) a write that
-            // fails halfway then leaves the shop disconnected, never with one license's app beside another's.
+            // fails halfway then leaves the shop disconnected, never with one project's app beside another's.
             if (!$firstConnect) {
                 self::writeSetting('activated', '0');
             }
@@ -563,7 +563,7 @@ class PaymentHoodConnection
     }
 
     /**
-     * Removes the stored connection: the license's id and name, both app ids, both keys, both signing secrets and the
+     * Removes the stored connection: the project's id and name, both app ids, both keys, both signing secrets and the
      * webhook token, in one database transaction. The gateway then takes no payments until a new connect. The sandbox
      * setting stays as it is.
      *

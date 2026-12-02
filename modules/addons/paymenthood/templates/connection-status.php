@@ -1,7 +1,7 @@
 <?php
 // Variables: $connection (array, from PaymentHoodHandler::getConnection()), $sandboxMode (bool|null: null leaves the mode out)
 //
-// Which PaymentHood license this WHMCS is connected to: the license's name and the ids as text, never a key, a token
+// Which PaymentHood project this WHMCS is connected to: the project's name and the ids as text, never a key, a token
 // or a secret. Shown on the gateway's settings page and on the PaymentHood Connection addon's page.
 if (!defined('WHMCS')) {
 	die('This file cannot be accessed directly');
@@ -12,30 +12,30 @@ $escape = function ($value) {
 };
 $cellStyle = 'padding:2px 14px 2px 0;';
 
-// A shop that was connected by a version before 1.4.0 has no license name stored, and one from before the license id
+// A shop that was connected by a version before 1.4.0 has no project name stored, and one from before the project id
 // was stored has neither. It is connected all the same, and is shown by what is known of it.
-$licenseName = (string) ($connection['licenseName'] ?? '');
-$licenseId = (string) ($connection['licenseId'] ?? '');
+$projectName = (string) ($connection['projectName'] ?? '');
+$projectId = (string) ($connection['projectId'] ?? '');
 ?>
 <?php if (!empty($connection['connected'])): ?>
 	<div data-testid="paymenthood-connected">
 		<div style="color:#28a745;font-weight:bold;">
 			&#10003;
-			<?php if ($licenseName !== ''): ?>
-				Connected to license <span data-testid="paymenthood-license-name"><?= $escape($licenseName) ?></span>
-			<?php elseif ($licenseId !== ''): ?>
-				Connected to license <?= $escape($licenseId) ?>
+			<?php if ($projectName !== ''): ?>
+				Connected to project <span data-testid="paymenthood-project-name"><?= $escape($projectName) ?></span>
+			<?php elseif ($projectId !== ''): ?>
+				Connected to project <?= $escape($projectId) ?>
 			<?php else: ?>
-				Connected to a PaymentHood license
+				Connected to a PaymentHood project
 			<?php endif; ?>
 		</div>
 		<table style="margin-top:8px;">
 			<tr>
-				<td style="<?= $cellStyle ?>">License ID</td>
-				<?php if ($licenseId !== ''): ?>
-					<td><code data-testid="paymenthood-license-id"><?= $escape($licenseId) ?></code></td>
+				<td style="<?= $cellStyle ?>">Project ID</td>
+				<?php if ($projectId !== ''): ?>
+					<td><code data-testid="paymenthood-project-id"><?= $escape($projectId) ?></code></td>
 				<?php else: ?>
-					<td data-testid="paymenthood-license-id-unknown">not known (connect again to show it)</td>
+					<td data-testid="paymenthood-project-id-unknown">not known (connect again to show it)</td>
 				<?php endif; ?>
 			</tr>
 			<tr>
@@ -56,7 +56,7 @@ $licenseId = (string) ($connection['licenseId'] ?? '');
 	</div>
 <?php else: ?>
 	<div data-testid="paymenthood-not-connected">
-		<div style="font-weight:bold;">Not connected to a PaymentHood license</div>
+		<div style="font-weight:bold;">Not connected to a PaymentHood project</div>
 		<div>PaymentHood takes no payments until this WHMCS is connected.</div>
 	</div>
 <?php endif; ?>

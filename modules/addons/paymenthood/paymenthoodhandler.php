@@ -28,7 +28,7 @@ class PaymentHoodHandler
     const PAYMENTHOOD_GATEWAY = 'paymenthood';
 
     /**
-     * The addon module whose admin page connects this WHMCS to a PaymentHood license. Not "paymenthood": an addon and
+     * The addon module whose admin page connects this WHMCS to a PaymentHood project. Not "paymenthood": an addon and
      * a gateway of one name would both declare paymenthood_config().
      */
     const CONNECT_ADDON_MODULE = 'paymenthoodconnect';
@@ -39,6 +39,22 @@ class PaymentHoodHandler
     private const APP_INACTIVE_APP_ID_SETTING = 'AppInactiveAppId';
     private const APP_INACTIVE_MESSAGE_SETTING = 'AppInactiveMessage';
     private const APP_INACTIVE_AT_SETTING = 'AppInactiveAt';
+
+    /** The client-area pages, in WHMCS's root folder, where a customer pays: an invoice, a checkout, Add Funds, an upgrade. */
+    private const CUSTOMER_PAYMENT_PAGES = ['viewinvoice.php', 'cart.php', 'clientarea.php', 'upgrade.php'];
+
+    /** PaymentHood's last error on a payment it cancelled because nobody used it in time. */
+    private const UNUSED_PAYMENT_EXPIRY_ERROR = 'Created state has reached its timeout';
+
+    /**
+     * PaymentHood's addresses, each under the configuration.php constant that replaces it. A test WHMCS defines all
+     * three to use another PaymentHood deployment; a store defines none.
+     */
+    private const SERVICE_URLS = [
+        'PAYMENTHOOD_API_URL' => 'https://merchant-api.paymenthood.com/api/v1',
+        'PAYMENTHOOD_CONSOLE_API_URL' => 'https://console-api.paymenthood.com/api',
+        'PAYMENTHOOD_CONSOLE_URL' => 'https://console.paymenthood.com',
+    ];
 
     private static function toMoney($value): float
     {
@@ -373,19 +389,87 @@ class PaymentHoodHandler
         return defined('ADMINAREA') && (bool) ADMINAREA;
     }
 
+    /**
+     * Whether this request is a customer's own page that may start a payment: a browser request to one of WHMCS's
+     * client-area pages, and a POST only from the invoice page's Pay button. WHMCS also draws the gateway's link for
+     * its mails: in its cron (02:00 invoice mails), in the admin area, in API and callback requests, and while it
+     * answers a form posted to the checkout; a payment started there expires unused, and PaymentHood then refuses
+     * another payment for the same invoice.
+     */
+    public static function isCustomerPaymentPage(): bool
+    {
+        return self::isCustomerPaymentRequest(PHP_SAPI, self::isAdminArea(), $_SERVER,
+            defined('ROOTDIR') ? (string) ROOTDIR : null);
+    }
+
+    /** {@see isCustomerPaymentPage()} on given inputs, so it can be tested outside WHMCS. */
+    public static function isCustomerPaymentRequest(string $sapi, bool $isAdminArea, array $server, ?string $rootDir): bool
+    {
+        if ($sapi === 'cli' || $isAdminArea || empty($server['REQUEST_METHOD'])) {
+            return false;
+        }
+
+        $script = (string) ($server['SCRIPT_FILENAME'] ?? '');
+        $page = self::entryScript($server);
+        if (!in_array($page, self::CUSTOMER_PAYMENT_PAGES, true)) {
+            return false;
+        }
+
+        // WHMCS answers a form posted to the checkout, the client area or an upgrade with a redirect, and draws that
+        // submission's mails meanwhile (seen on dev, 2026-12-01: the checkout's own POST drew "Customer Invoice" and
+        // started its payment). The one form that pays is the invoice page's Pay button.
+        if (strtoupper((string) $server['REQUEST_METHOD']) === 'POST' && $page !== 'viewinvoice.php') {
+            return false;
+        }
+
+        // The client-area pages are in WHMCS's root folder; a module's or a callback's file of the same name is not.
+        if ($rootDir === null) {
+            return true;
+        }
+
+        $scriptDir = realpath(dirname($script));
+        return $scriptDir !== false && $scriptDir === realpath($rootDir);
+    }
+
+    /**
+     * The file name of the request's entry script. The one reading of the request for both "may a payment start" and
+     * "is this the invoice page", so the two can never disagree.
+     */
+    private static function entryScript(array $server): string
+    {
+        return basename((string) ($server['SCRIPT_FILENAME'] ?? ''));
+    }
+
+    /**
+     * Whether PaymentHood cancelled this payment because nobody used it in time. The customer never tried to pay, so
+     * the invoice is not marked failed and no "payment failed" mail goes out.
+     */
+    public static function isUnusedPaymentExpiry(array $payment): bool
+    {
+        return ($payment['paymentState'] ?? '') === 'Failed'
+            && stripos((string) ($payment['lastError'] ?? ''), self::UNUSED_PAYMENT_EXPIRY_ERROR) !== false;
+    }
+
+    /** Whether PaymentHood refused a new payment because the invoice already has one: it takes one per invoice. */
+    public static function isDuplicateReferenceError(string $error): bool
+    {
+        return stripos($error, 'DuplicateReferenceIdException') !== false
+            || stripos($error, 'ProviderReferenceId already used') !== false;
+    }
+
     public static function getCustomerAppInactiveMessage(): string
     {
         return self::APP_INACTIVE_CUSTOMER_MESSAGE;
     }
 
-    public static function getManageLicensesUrl(?string $appId): ?string
+    public static function getManageProjectsUrl(?string $appId): ?string
     {
         $appId = is_string($appId) ? trim($appId) : '';
         if ($appId === '') {
             return null;
         }
 
-        return rtrim(self::paymenthood_ConsoleUrl(), '/') . '/' . urlencode($appId) . '/licenses';
+        return rtrim(self::paymenthood_ConsoleUrl(), '/') . '/' . urlencode($appId) . '/projects';
     }
 
     public static function getGatewaySetting(string $setting)
@@ -407,11 +491,11 @@ class PaymentHoodHandler
     }
 
     /**
-     * The connection to a PaymentHood license as the admin pages show it: the license's name and the ids, never a key,
-     * a token or a secret. Read-only. A license is connected, changed and removed only by the PaymentHood Connection
+     * The connection to a PaymentHood project as the admin pages show it: the project's name and the ids, never a key,
+     * a token or a secret. Read-only. A project is connected, changed and removed only by the PaymentHood Connection
      * addon's admin page (modules/addons/paymenthoodconnect), never from here.
      *
-     * @return array{connected: bool, licenseId: string, licenseName: string, liveAppId: string, sandboxAppId: string}
+     * @return array{connected: bool, projectId: string, projectName: string, liveAppId: string, sandboxAppId: string}
      */
     public static function getConnection(): array
     {
@@ -422,8 +506,8 @@ class PaymentHoodHandler
 
         return [
             'connected' => $read('activated') === '1',
-            'licenseId' => $read('licenseId'),
-            'licenseName' => $read('licenseName'),
+            'projectId' => $read('projectId'),
+            'projectName' => $read('projectName'),
             'liveAppId' => $read('LiveAppId'),
             'sandboxAppId' => $read('SandboxAppId'),
         ];
@@ -568,14 +652,14 @@ class PaymentHoodHandler
             }
 
             if ($isActive === false) {
-                $licenseExpirationTime = '';
-                if (is_array($decoded) && isset($decoded['licenseExpirationTime']) && is_string($decoded['licenseExpirationTime'])) {
-                    $licenseExpirationTime = trim($decoded['licenseExpirationTime']);
+                $projectExpirationTime = '';
+                if (is_array($decoded) && isset($decoded['projectExpirationTime']) && is_string($decoded['projectExpirationTime'])) {
+                    $projectExpirationTime = trim($decoded['projectExpirationTime']);
                 }
 
                 $message = 'PaymentHood app is inactive.';
-                if ($licenseExpirationTime !== '') {
-                    $message .= ' License expiration time: ' . $licenseExpirationTime;
+                if ($projectExpirationTime !== '') {
+                    $message .= ' Project expiration time: ' . $projectExpirationTime;
                 }
 
                 self::markAppInactive($appId, $message);
@@ -698,7 +782,7 @@ class PaymentHoodHandler
     {
         $isAdminArea = self::isAdminArea();
         $errorMessage = $isAdminArea
-            ? 'PaymentHood app is inactive. Please review the license in the PaymentHood console.'
+            ? 'PaymentHood app is inactive. Please review the project in the PaymentHood console.'
             : self::getCustomerAppInactiveMessage();
 
         $details = $isAdminArea && is_string($details) ? trim($details) : '';
@@ -706,8 +790,8 @@ class PaymentHoodHandler
         return self::renderTemplate('error-general', [
             'errorMessage' => $errorMessage,
             'details' => $details !== '' ? $details : null,
-            'actionUrl' => $isAdminArea ? self::getManageLicensesUrl($appId) : null,
-            'actionLabel' => 'Manage PaymentHood License',
+            'actionUrl' => $isAdminArea ? self::getManageProjectsUrl($appId) : null,
+            'actionLabel' => 'Manage PaymentHood Project',
         ]);
     }
 
@@ -1234,10 +1318,12 @@ class PaymentHoodHandler
     public static function handleInvoice(array $params)
     {
         $appId = null;
+        $token = null;
+        $useSandbox = false;
+        $invoiceId = (int) ($params['invoiceid'] ?? 0);
 
         try {
             $clientId = (int) ($params['clientdetails']['userid'] ?? 0);
-            $invoiceId = (int) ($params['invoiceid'] ?? 0);
 
             $isInvoicePayment = $invoiceId > 0;
             $cartProducts = $_SESSION['cart']['products'] ?? [];
@@ -1396,7 +1482,7 @@ class PaymentHoodHandler
             // On that page we must NEVER auto-redirect — the customer must see the invoice
             // and explicitly click Pay. Auto-redirect only applies to the checkout flow
             // (cart confirmation page, etc.) where the customer has already committed.
-            $isViewInvoicePage = basename($_SERVER['SCRIPT_NAME'] ?? '') === 'viewinvoice.php';
+            $isViewInvoicePage = self::entryScript($_SERVER) === 'viewinvoice.php';
 
             // Redirect to PaymentHood when:
             // 1. Customer explicitly submitted the payment form (POST with paymentmethod=paymenthood)
@@ -1413,14 +1499,18 @@ class PaymentHoodHandler
                 $currency = $params['currency'];
                 $clientEmail = $params['clientdetails']['email'] ?? '';
 
-                // Return cached redirectUrl immediately if this invoice already has
-                // a hosted-page session — prevents duplicate referenceId API errors
-                // when WHMCS calls paymenthood_link() more than once per request.
-                $sessionCacheKey = 'paymenthood_redirect_' . $invoiceId;
-                $cachedRedirectUrl = $_SESSION[$sessionCacheKey] ?? null;
-                if (!empty($cachedRedirectUrl)) {
-                    return '<style>html,body{display:none!important}</style>'
-                        . '<script>window.location.replace(' . json_encode($cachedRedirectUrl) . ');</script>';
+                // PaymentHood takes one payment per invoice: one already started is resumed (WHMCS may draw this
+                // link more than once, and a checkout's own mail may have started it), and one that ended is shown
+                // as ended. Asked each time, as a remembered address outlives its payment.
+                if ($isInvoicePayment) {
+                    $existing = self::checkInvoiceStatus((string) $invoiceId, (string) $appId, (string) $token);
+                    if (($existing['exists'] ?? false) === true) {
+                        if (($existing['status'] ?? '') === 'Created' && !empty($existing['redirectUrl'])) {
+                            return self::redirectPage($existing['redirectUrl']);
+                        }
+
+                        return self::renderInvoiceUI((string) $invoiceId, (string) $appId, (string) $token, false, $useSandbox, $existing);
+                    }
                 }
 
                 // Check if invoice contains any recurring/subscription items
@@ -1492,19 +1582,7 @@ class PaymentHoodHandler
                     self::appendInvoiceNoteIfMissing((int) $invoiceId, '[PaymentHood Sandbox]', $noteLine);
                 }
 
-                // Store the redirectUrl in session so any subsequent render of
-                // paymenthood_link() for the same invoice reuses it instead of
-                // making a second hosted-page API call (which PaymentHood rejects
-                // as a duplicate referenceId).
-                $_SESSION[$sessionCacheKey] = $response['redirectUrl'];
-
-                // Cannot use header()+exit — that kills WHMCS before it sends
-                // checkout emails (Order Confirmation, Customer Invoice, New Order
-                // Notification). Instead, hide the entire page immediately via CSS
-                // and redirect via JS. The user sees nothing; PHP completes normally
-                // so WHMCS finishes sending all emails.
-                return '<style>html,body{display:none!important}</style>'
-                    . '<script>window.location.replace(' . json_encode($response['redirectUrl']) . ');</script>';
+                return self::redirectPage($response['redirectUrl']);
             }
 
             // Initial render: show Pay button UI
@@ -1527,7 +1605,21 @@ class PaymentHoodHandler
             $isSandbox = self::isSandboxModeEnabled();
             $sandboxNotice = $isSandbox ? self::renderTemplate('sandbox-notice') : '';
 
-            self::reportCheckoutFailure((int) ($params['invoiceid'] ?? 0), $ex->getMessage());
+            // PaymentHood takes one payment per invoice, so a second start found the first one (started between the
+            // check above and this start): shown here, to continue or as ended, as on the invoice page.
+            if ($invoiceId > 0 && is_string($appId) && is_string($token) && self::isDuplicateReferenceError($ex->getMessage())) {
+                $existing = self::checkInvoiceStatus((string) $invoiceId, $appId, $token);
+                if (($existing['exists'] ?? false) === true) {
+                    return self::renderInvoiceUI((string) $invoiceId, $appId, $token, false, $useSandbox, $existing);
+                }
+
+                // The payment exists but could not be read just now: never offer a new one, which would be refused.
+                return $sandboxNotice . self::renderTemplate('error-general', [
+                    'errorMessage' => 'We could not load your payment just now. Please try again in a moment.',
+                ]);
+            }
+
+            self::reportCheckoutFailure($invoiceId, $ex->getMessage());
 
             if ($ex instanceof PaymentHoodAppInactiveException || self::isAppInactiveError($ex)) {
                 $inactiveAppId = $ex instanceof PaymentHoodAppInactiveException
@@ -1544,12 +1636,33 @@ class PaymentHoodHandler
         }
     }
 
-    public static function renderInvoiceUI($invoiceId, $appId, $token, $autoSubmit = false, $useSandbox = false)
+    /**
+     * The page's content that sends the browser to $url. Not header() and exit: that would stop WHMCS before it sends
+     * the checkout's mails (Order Confirmation, Customer Invoice, New Order Notification). The page is hidden at once
+     * and PHP completes normally.
+     */
+    private static function redirectPage(string $url): string
+    {
+        return '<style>html,body{display:none!important}</style>'
+            . '<script>window.location.replace(' . json_encode($url) . ');</script>';
+    }
+
+    /** @param array|null $paymentStatus checkInvoiceStatus()'s answer when the caller has it already; asked for otherwise. */
+    public static function renderInvoiceUI($invoiceId, $appId, $token, $autoSubmit = false, $useSandbox = false, ?array $paymentStatus = null)
     {
         // Check if payment already exists
-        $paymentStatus = self::checkInvoiceStatus($invoiceId, $appId, $token);
+        $paymentStatus = $paymentStatus ?? self::checkInvoiceStatus($invoiceId, $appId, $token);
 
         $sandboxNotice = $useSandbox ? self::renderTemplate('sandbox-notice') : '';
+
+        // PaymentHood takes one payment per invoice, and this one's failed or expired: the invoice can't be paid
+        // online any more, so the customer is told to order again and the shop's admins hear of it.
+        if (($paymentStatus['exists'] ?? false) === true && ($paymentStatus['status'] ?? '') === 'Failed') {
+            self::reportCheckoutFailure((int) $invoiceId, "This invoice's PaymentHood payment "
+                . ($paymentStatus['paymentId'] ?? '') . ' ended as Failed, and PaymentHood takes one payment per invoice.');
+
+            return $sandboxNotice . self::renderTemplate('invoice-payment-ended');
+        }
 
         self::safeLogModuleCall('handler_render_invoice_ui', [
             'invoiceId' => $invoiceId,
@@ -2033,15 +2146,15 @@ class PaymentHoodHandler
         // Fetch credentials as stored in tblpaymentgateways.
         $rows = Capsule::table('tblpaymentgateways')
             ->where('gateway', 'paymenthood')
-            ->whereIn('setting', [$appIdSetting, $tokenSetting, 'webhookToken', 'licenseId'])
+            ->whereIn('setting', [$appIdSetting, $tokenSetting, 'webhookToken', 'projectId'])
             ->get()
             ->keyBy('setting');
 
         $appId = isset($rows[$appIdSetting]) ? $rows[$appIdSetting]->value : null;
         $token = isset($rows[$tokenSetting]) ? $rows[$tokenSetting]->value : null;
         $webhookToken = isset($rows['webhookToken']) ? $rows['webhookToken']->value : null;
-        $licenseId = isset($rows['licenseId']) ? $rows['licenseId']->value : null;
-        return ['appId' => $appId, 'token' => $token, 'webhookToken' => $webhookToken, 'licenseId' => $licenseId, 'useSandbox' => $useSandbox];
+        $projectId = isset($rows['projectId']) ? $rows['projectId']->value : null;
+        return ['appId' => $appId, 'token' => $token, 'webhookToken' => $webhookToken, 'projectId' => $projectId, 'useSandbox' => $useSandbox];
     }
 
     public static function getSystemUrl()
@@ -2060,7 +2173,7 @@ class PaymentHoodHandler
 
     public static function paymenthood_ConsoleUrl(): string
     {
-        return rtrim('https://console.paymenthood.com/', '/');
+        return self::serviceUrl('PAYMENTHOOD_CONSOLE_URL');
     }
 
     // ── Refund two-factor authentication ────────────────────────────────
@@ -2258,11 +2371,56 @@ class PaymentHoodHandler
 
     public static function paymenthood_getPaymentAppBaseUrl(): string
     {
-        return rtrim('https://appapi.paymenthood.com/api/', '/');
+        return self::serviceUrl('PAYMENTHOOD_CONSOLE_API_URL');
     }
 
     public static function paymenthood_getPaymentBaseUrl(): string
     {
-        return rtrim('https://api.paymenthood.com/api/v1', '/');
+        return self::serviceUrl('PAYMENTHOOD_API_URL');
+    }
+
+    private static function serviceUrl(string $constant): string
+    {
+        $defined = [];
+        foreach (array_keys(self::SERVICE_URLS) as $name) {
+            if (defined($name)) {
+                $defined[$name] = constant($name);
+            }
+        }
+
+        return self::serviceUrls($defined)[$constant];
+    }
+
+    /**
+     * The addresses to call, given the constants configuration.php defines: production's, or all three of another
+     * deployment's. A partial set throws, as it would send one deployment's keys to another; so does a plain-http
+     * address, as the keys travel in a header.
+     */
+    public static function serviceUrls(array $defined): array
+    {
+        if ($defined === []) {
+            return self::SERVICE_URLS;
+        }
+
+        $missing = array_values(array_diff(array_keys(self::SERVICE_URLS), array_keys($defined)));
+        if ($missing !== []) {
+            throw new \RuntimeException('PaymentHood: configuration.php defines ' . implode(', ', array_keys($defined))
+                . ' but not ' . implode(', ', $missing) . '. Define all three PaymentHood addresses, or none.');
+        }
+
+        $urls = [];
+        foreach (array_keys(self::SERVICE_URLS) as $name) {
+            $url = $defined[$name];
+            $parts = is_string($url) ? parse_url($url) : false;
+            // A base address: the API's paths are added to it, so nothing may follow its path.
+            if (!is_array($parts) || strtolower($parts['scheme'] ?? '') !== 'https' || ($parts['host'] ?? '') === ''
+                || isset($parts['user']) || isset($parts['pass']) || isset($parts['query']) || isset($parts['fragment'])) {
+                throw new \RuntimeException("PaymentHood: $name in configuration.php must be an https:// address with a host"
+                    . ' and no user, query or fragment.');
+            }
+            $urls[$name] = rtrim($url, '/');
+        }
+
+        return $urls;
     }
 }

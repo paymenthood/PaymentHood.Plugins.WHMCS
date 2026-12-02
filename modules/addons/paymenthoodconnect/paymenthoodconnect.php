@@ -2,7 +2,7 @@
 /**
  * PaymentHood Connection (WHMCS addon module)
  *
- * The admin page where this WHMCS is connected to a PaymentHood license, connected to another one, or disconnected.
+ * The admin page where this WHMCS is connected to a PaymentHood project, connected to another one, or disconnected.
  *
  * It is an addon module because that is the admin controller WHMCS gives a module: WHMCS runs
  * paymenthoodconnect_output() only inside its admin area (addonmodules.php), for a signed-in admin whose role was
@@ -25,9 +25,9 @@ function paymenthoodconnect_config()
 {
     return [
         'name' => 'PaymentHood Connection',
-        'description' => 'Connects this WHMCS to a PaymentHood license, shows which license is connected, and disconnects it. '
+        'description' => 'Connects this WHMCS to a PaymentHood project, shows which project is connected, and disconnects it. '
             . 'Used together with the PaymentHood payment gateway.',
-        'version' => '1.4.0',
+        'version' => '1.4.1',
         'author' => 'OmegaHood LLC',
         'fields' => [],
     ];
@@ -143,11 +143,11 @@ function paymenthoodconnect_start(int $adminId): array
 }
 
 /**
- * The callback: the browser comes back from PaymentHood's console with the license the admin chose and a code.
+ * The callback: the browser comes back from PaymentHood's console with the project the admin chose and a code.
  *
  * The checks run in this order, and each one that fails stores nothing: a signed-in admin with access to this page
  * (checked before this is called); a pending connect of this admin, at most 15 minutes old; its state in the address;
- * a license id and a code. The pending connect is then used up, and only after that is PaymentHood called.
+ * a project id and a code. The pending connect is then used up, and only after that is PaymentHood called.
  *
  * @param callable|null $send Replaces the HTTP calls in the plain-PHP checks (tests/connect-check.php).
  * @return array{notice: string}
@@ -169,9 +169,9 @@ function paymenthoodconnect_callback(int $adminId, ?callable $send = null): arra
         return paymenthoodconnect_refuse($adminId, 'state_mismatch');
     }
 
-    $licenseId = paymenthoodconnect_param($_GET, 'licenseId');
+    $projectId = paymenthoodconnect_param($_GET, 'projectId');
     $authorizationCode = paymenthoodconnect_param($_GET, 'authorizationCode');
-    $isUsable = PaymentHoodConnection::isLicenseId($licenseId) && PaymentHoodConnection::isBearerToken($authorizationCode);
+    $isUsable = PaymentHoodConnection::isProjectId($projectId) && PaymentHoodConnection::isBearerToken($authorizationCode);
 
     // This is the answer the pending connect was waiting for, so the pending connect is used up here, whatever the
     // answer turns out to be: its verifier is read, it is removed for good, and only then is PaymentHood called. A
@@ -189,20 +189,20 @@ function paymenthoodconnect_callback(int $adminId, ?callable $send = null): arra
         return paymenthoodconnect_refuse($adminId, 'gateway_inactive');
     }
 
-    $reply = PaymentHoodConnection::requestConnection($licenseId, $authorizationCode, $codeVerifier, $send);
+    $reply = PaymentHoodConnection::requestConnection($projectId, $authorizationCode, $codeVerifier, $send);
     if ($reply['httpCode'] !== 200) {
         return paymenthoodconnect_refuse($adminId, PaymentHoodConnection::failureNotice($reply['httpCode'], $reply['body']), [
-            'licenseId' => $licenseId,
+            'projectId' => $projectId,
             'httpCode' => $reply['httpCode'],
             'curlError' => $reply['error'],
         ]);
     }
 
-    // All of the answer or none of it: an answer that lacks an app, a key or the license it was asked for stores
+    // All of the answer or none of it: an answer that lacks an app, a key or the project it was asked for stores
     // nothing, and what was connected before stays as it was.
-    $connection = PaymentHoodConnection::parseConnection(json_decode($reply['body'], true), $licenseId);
+    $connection = PaymentHoodConnection::parseConnection(json_decode($reply['body'], true), $projectId);
     if ($connection === null) {
-        return paymenthoodconnect_refuse($adminId, 'incomplete_answer', ['licenseId' => $licenseId]);
+        return paymenthoodconnect_refuse($adminId, 'incomplete_answer', ['projectId' => $projectId]);
     }
 
     try {
@@ -210,7 +210,7 @@ function paymenthoodconnect_callback(int $adminId, ?callable $send = null): arra
     } catch (\Throwable $e) {
         // Only what kind of error: a database error's message can quote the keys it was writing.
         return paymenthoodconnect_refuse($adminId, 'store_failed', [
-            'licenseId' => $licenseId,
+            'projectId' => $projectId,
             'exception' => get_class($e),
         ]);
     }
@@ -233,7 +233,7 @@ function paymenthoodconnect_callback(int $adminId, ?callable $send = null): arra
 
     PaymentHoodHandler::safeLogModuleCall('connect_completed', [
         'adminId' => $adminId,
-        'licenseId' => $connection['licenseId'],
+        'projectId' => $connection['projectId'],
         'liveAppId' => $connection['live']['appId'],
         'sandboxAppId' => $connection['sandbox']['appId'],
     ], [
@@ -259,7 +259,7 @@ function paymenthoodconnect_disconnect(int $adminId): array
         return paymenthoodconnect_refuse($adminId, 'invalid_token');
     }
 
-    $licenseId = PaymentHoodHandler::getConnection()['licenseId'];
+    $projectId = PaymentHoodHandler::getConnection()['projectId'];
     try {
         PaymentHoodConnection::clearConnection();
     } catch (\Throwable $e) {
@@ -267,13 +267,13 @@ function paymenthoodconnect_disconnect(int $adminId): array
     }
 
     // A connect that was started and not finished is not finished after a disconnect either, and the notice about an
-    // inactive app was about the license that is gone.
+    // inactive app was about the project that is gone.
     PaymentHoodConnection::removePendingConnect();
     PaymentHoodHandler::clearAppInactiveState();
 
     PaymentHoodHandler::safeLogModuleCall('connect_disconnected', [
         'adminId' => $adminId,
-        'licenseId' => $licenseId,
+        'projectId' => $projectId,
     ], []);
 
     return ['notice' => 'disconnected'];
@@ -337,8 +337,8 @@ function paymenthoodconnect_redirect(string $url): void
 function paymenthoodconnect_notices(): array
 {
     return [
-        'connected' => ['success', 'This WHMCS is now connected to the license shown below.'],
-        'connected_webhook_failed' => ['warning', 'This WHMCS is now connected to the license shown below, but PaymentHood could not be told which token to send with its webhooks for at least one of the two apps, so payment notifications may be refused. Press "Connect to another license" and choose the same license to try again.'],
+        'connected' => ['success', 'This WHMCS is now connected to the project shown below.'],
+        'connected_webhook_failed' => ['warning', 'This WHMCS is now connected to the project shown below, but PaymentHood could not be told which token to send with its webhooks for at least one of the two apps, so payment notifications may be refused. Press "Connect to another project" and choose the same project to try again.'],
         'disconnected' => ['success', 'Disconnected. PaymentHood takes no payments until this WHMCS is connected again.'],
         'cancelled' => ['info', 'The connect was cancelled on PaymentHood. Nothing was changed.'],
         'invalid_token' => ['danger', 'The security token of the form was missing or out of date. Nothing was changed; please try again.'],
@@ -350,8 +350,8 @@ function paymenthoodconnect_notices(): array
         'state_mismatch' => ['danger', 'This answer does not belong to the connect that was started here. Nothing was changed.'],
         'bad_callback' => ['danger', 'PaymentHood sent back an answer that cannot be used. Nothing was changed; please start the connect again.'],
         'code_expired' => ['danger', 'PaymentHood\'s code ran out before it was used (it lives one minute). Nothing was changed; please start the connect again.'],
-        'code_refused' => ['danger', 'PaymentHood refused the code: it was not made for this connect, or it belongs to another license. Nothing was changed.'],
-        'license_closed' => ['danger', 'That license is closed. Nothing was changed; please connect to another license.'],
+        'code_refused' => ['danger', 'PaymentHood refused the code: it was not made for this connect, or it belongs to another project. Nothing was changed.'],
+        'project_closed' => ['danger', 'That project is closed. Nothing was changed; please connect to another project.'],
         'incomplete_answer' => ['danger', 'PaymentHood\'s answer was not complete, so none of it was stored. Nothing was changed.'],
         'store_failed' => ['danger', 'The connection could not be saved in the WHMCS database. The status below says whether this WHMCS is still connected; if it is not, connect again.'],
         'connect_failed' => ['danger', 'PaymentHood could not be reached, or it refused the connect. Nothing was changed; Utilities > Logs > Module Log (paymenthood) has the details.'],
@@ -360,7 +360,7 @@ function paymenthoodconnect_notices(): array
 }
 
 /**
- * The page: which license is connected, and the buttons. Showing it starts nothing and makes no state; the only
+ * The page: which project is connected, and the buttons. Showing it starts nothing and makes no state; the only
  * token in it is WHMCS's own CSRF token.
  */
 function paymenthoodconnect_render(string $noticeCode): void
@@ -402,7 +402,7 @@ function paymenthoodconnect_render(string $noticeCode): void
         . $tokenField
         . '<input type="hidden" name="paymenthood_action" value="connect">'
         . '<button type="submit" class="btn btn-primary" data-testid="paymenthood-connect"' . ($gatewayActive ? '' : ' disabled') . '>'
-        . ($connected ? 'Connect to another license' : 'Connect PaymentHood')
+        . ($connected ? 'Connect to another project' : 'Connect PaymentHood')
         . '</button></form>';
 
     if ($connected) {
@@ -416,8 +416,8 @@ function paymenthoodconnect_render(string $noticeCode): void
 
     $html .= '<p style="margin-top:16px;">'
         . ($connected
-            ? 'Connecting again replaces this connection. On PaymentHood\'s console you choose the license: the same one, to fetch its keys and webhook signing secrets anew, or another one, to move this WHMCS to it. The sandbox or live mode this WHMCS uses does not change.'
-            : 'The button takes you to PaymentHood\'s console. Sign in there, choose one of your licenses (or make your first) and confirm; you are then sent back to this page.')
+            ? 'Connecting again replaces this connection. On PaymentHood\'s console you choose the project: the same one, to fetch its keys and webhook signing secrets anew, or another one, to move this WHMCS to it. The sandbox or live mode this WHMCS uses does not change.'
+            : 'The button takes you to PaymentHood\'s console. Sign in there, choose one of your projects (or make your first) and confirm; you are then sent back to this page.')
         . '</p>';
 
     $links = [];

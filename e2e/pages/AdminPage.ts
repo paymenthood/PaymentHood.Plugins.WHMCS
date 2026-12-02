@@ -50,7 +50,7 @@ export class AdminPage {
   /**
    * Activate the "PaymentHood Connection" addon module if it isn't already, and
    * give the Full Administrator role access to it (System Settings > Addon
-   * Modules). Its admin page is where WHMCS is connected to a PaymentHood license.
+   * Modules). Its admin page is where WHMCS is connected to a PaymentHood project.
    *
    * WHMCS renders one row per addon: an anchor <a name="MODULE">, the buttons
    * #MODULE_disable / #MODULE_configure, and an inline settings form in

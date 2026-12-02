@@ -280,7 +280,7 @@ function paymenthood_enforceWebhookSignature(string $referenceId, ?string $rawBo
             'referenceId' => $referenceId,
         ], [
             'result' => 'skipped',
-            '_note'  => 'No webhook signing secret is stored for the active app, so only the Bearer token was checked. Connect again under Addons > PaymentHood Connection (the same license) to fetch it.',
+            '_note'  => 'No webhook signing secret is stored for the active app, so only the Bearer token was checked. Connect again under Addons > PaymentHood Connection (the same project) to fetch it.',
         ]);
         return;
     }
@@ -416,6 +416,9 @@ function processPaymenthoodCallback(string $referenceId, bool $validateAuthoriza
     $paymentState = $data['paymentState'] ?? 'unknown';
     $transactionId = $data['paymentId'] ?? 'N/A'; // fallback
 
+    // Nobody used this payment and PaymentHood cancelled it: the customer never tried to pay.
+    $isUnusedExpiry = is_array($data) && PaymentHoodHandler::isUnusedPaymentExpiry($data);
+
     // Extract fee from feeBreakdown (appFee + providerFee)
     $totalFee = PaymentHoodHandler::extractTotalFee($data);
 
@@ -489,8 +492,16 @@ function processPaymenthoodCallback(string $referenceId, bool $validateAuthoriza
             }
         }
 
-        if (stripos($newNotes, 'Payment provider state') === false) {
-            $line = "Payment provider state: {$paymentState}";
+        // The state line follows the payment: one line, changed when the state changes.
+        $line = 'Payment provider state: ' . ($isUnusedExpiry ? 'Expired' : $paymentState);
+        $statePattern = '/^Payment provider state:.*$/mi';
+        if (preg_match($statePattern, $newNotes)) {
+            $replaced = preg_replace($statePattern, $line, $newNotes, 1);
+            if (is_string($replaced) && $replaced !== $newNotes) {
+                $newNotes = $replaced;
+                $changed = true;
+            }
+        } else {
             $newNotes = trim($newNotes);
             $newNotes = $newNotes !== '' ? ($newNotes . "\n" . $line) : $line;
             $changed = true;
@@ -514,10 +525,6 @@ function processPaymenthoodCallback(string $referenceId, bool $validateAuthoriza
 
     // decide for invoice based on payment provider state
     if ($paymentState === 'Captured') {
-        // Clear the session redirect cache for this invoice so a future payment
-        // attempt (e.g. after expiry or on a new invoice) gets a fresh hosted-page.
-        unset($_SESSION['paymenthood_redirect_' . $invoiceId]);
-
         // Payment Success
         // The webhook (POST) and the customer's browser return (GET) normally arrive together, so the
         // check-then-record step below runs under a per-invoice lock and re-reads the invoice after taking it.
@@ -750,13 +757,12 @@ function processPaymenthoodCallback(string $referenceId, bool $validateAuthoriza
             logTransaction(PAYMENTHOOD_GATEWAY, $data, 'Failed');
         }
 
-        // Clear session cache.
-        unset($_SESSION['paymenthood_redirect_' . $invoiceId]);
-
         if ($isRecurringRenewalInvoice) {
             // Renewal failures should remain payable, so send the retry-oriented email
-            // while the invoice is still Unpaid.
-            $emailStatus = paymenthood_sendRecurringFailureEmail($invoiceId);
+            // while the invoice is still Unpaid. A payment that expired unused was no try of the customer's.
+            $emailStatus = $isUnusedExpiry
+                ? ['sent' => false, 'method' => null, 'error' => 'Not sent: the payment expired unused.', 'details' => []]
+                : paymenthood_sendRecurringFailureEmail($invoiceId);
 
             PaymentHoodHandler::safeLogModuleCall('callback_payment_failed', [
                 'invoiceId'     => $invoiceId,
@@ -802,13 +808,16 @@ function processPaymenthoodCallback(string $referenceId, bool $validateAuthoriza
         // One-time checkout failures are final in this workflow: cancel invoice and
         // pending order first, then send a single cancelled/final-state email.
 
-        // Cancel the invoice.
+        // Cancel the invoice. Its notes keep what they held, the reason added below them; when they could not be
+        // read, they are left as they are rather than replaced by the reason.
         try {
-            localAPI('UpdateInvoice', [
-                'invoiceid' => $invoiceId,
-                'status'    => 'Cancelled',
-                'notes'     => 'Payment failed via PaymentHood',
-            ]);
+            $cancelReason = $isUnusedExpiry ? 'Payment expired unused via PaymentHood' : 'Payment failed via PaymentHood';
+            $cancelUpdate = ['invoiceid' => $invoiceId, 'status' => 'Cancelled'];
+            if (($currentInvoiceData['result'] ?? '') === 'success') {
+                $notesBefore = trim((string) ($currentInvoiceData['notes'] ?? ''));
+                $cancelUpdate['notes'] = $notesBefore !== '' ? $notesBefore . "\n" . $cancelReason : $cancelReason;
+            }
+            localAPI('UpdateInvoice', $cancelUpdate);
         } catch (Exception $e) {
             PaymentHoodHandler::safeLogModuleCall('callback_invoice_cancel_error', [
                 'invoiceId' => $invoiceId,

@@ -48,7 +48,7 @@ export async function getGatewaySetting(setting: string): Promise<string | null>
   });
 }
 
-/** True when the PaymentHood gateway is connected to a PaymentHood license. */
+/** True when the PaymentHood gateway is connected to a PaymentHood project. */
 export async function isGatewayActivated(): Promise<boolean> {
   return (await getGatewaySetting('activated')) === '1';
 }

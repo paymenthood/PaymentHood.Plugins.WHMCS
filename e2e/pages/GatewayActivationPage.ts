@@ -2,19 +2,19 @@ import { Page, expect } from '@playwright/test';
 import { cfg, CONNECT_ADDON } from '../fixtures/config.js';
 
 /**
- * Drives the connect of this WHMCS to a PaymentHood license.
+ * Drives the connect of this WHMCS to a PaymentHood project.
  *
  * The plugin's connection page (the admin page of its "PaymentHood Connection"
  * addon) sends the browser to the PaymentHood Console's /connect page (real
- * sandbox login). There the merchant signs in, chooses one of their licenses (or
+ * sandbox login). There the merchant signs in, chooses one of their projects (or
  * makes their first) and confirms, and the console sends the browser back to the
- * connection page with a code the plugin trades for the license's two app keys.
+ * connection page with a code the plugin trades for the project's two app keys.
  *
  * The PaymentHood Console is EXTERNAL and not part of this repo. Its connect page
  * has stable test ids:
- *   connect-license-{licenseId}   radio of one of the merchant's licenses
- *   connect-license-new           radio of "a new license"
- *   connect-new-license-name      name field of the new license
+ *   connect-project-{projectId}   radio of one of the merchant's projects
+ *   connect-project-new           radio of "a new project"
+ *   connect-new-project-name      name field of the new project
  *   connect-submit, connect-cancel
  * Its sign-in form has none, so those selectors stay deliberately generic. If the
  * sign-in fails, record the real flow with:  npx playwright codegen <console-url>
@@ -34,19 +34,19 @@ export class GatewayActivationPage {
     ).toBeVisible();
   }
 
-  /** True when the connection page shows a connected license. */
+  /** True when the connection page shows a connected project. */
   async isConnected(): Promise<boolean> {
     return (await this.page.getByTestId('paymenthood-connected').count()) > 0;
   }
 
-  /** The id of the connected license, as the connection page shows it. */
-  async connectedLicenseId(): Promise<string> {
-    return (await this.page.getByTestId('paymenthood-license-id').innerText()).trim();
+  /** The id of the connected project, as the connection page shows it. */
+  async connectedProjectId(): Promise<string> {
+    return (await this.page.getByTestId('paymenthood-project-id').innerText()).trim();
   }
 
   /**
    * Press the connect button, complete the merchant login and the choice of a
-   * license on the PaymentHood Console, and wait for the redirect back into WHMCS.
+   * project on the PaymentHood Console, and wait for the redirect back into WHMCS.
    */
   async connect(): Promise<void> {
     await this.open();
@@ -60,20 +60,20 @@ export class GatewayActivationPage {
       waitUntil: 'commit',
     });
     await this.loginToConsoleIfNeeded();
-    await this.chooseLicenseAndConfirm();
+    await this.chooseProjectAndConfirm();
 
     // Back in WHMCS: the connection page, at its clean address, says how it went.
     await this.page.waitForURL(new RegExp(`addonmodules\\.php\\?module=${CONNECT_ADDON}&paymenthood_notice=`, 'i'), {
       timeout: 60_000,
     });
     expect(this.page.url(), 'no code and no state is left in the address bar').not.toMatch(
-      /authorizationCode|paymenthood_state|licenseId/i,
+      /authorizationCode|paymenthood_state|projectId/i,
     );
     await expect(this.page.getByTestId('paymenthood-notice')).toContainText(/now connected/i, { timeout: 30_000 });
     await expect(this.page.getByTestId('paymenthood-connected')).toBeVisible();
 
-    if (cfg.paymenthood.licenseId) {
-      expect((await this.connectedLicenseId()).toLowerCase()).toBe(cfg.paymenthood.licenseId.toLowerCase());
+    if (cfg.paymenthood.projectId) {
+      expect((await this.connectedProjectId()).toLowerCase()).toBe(cfg.paymenthood.projectId.toLowerCase());
     }
   }
 
@@ -99,28 +99,28 @@ export class GatewayActivationPage {
   }
 
   /**
-   * On the console's /connect page: choose the license and confirm.
+   * On the console's /connect page: choose the project and confirm.
    *
-   * With PH_LICENSE_ID set, that license is chosen; with PH_NEW_LICENSE_NAME set, a
-   * new license of that name is made. With neither, the console's own choice
-   * stands: the merchant's newest license, or, when they have none yet, a first
-   * license named after this shop.
+   * With PH_PROJECT_ID set, that project is chosen; with PH_NEW_PROJECT_NAME set, a
+   * new project of that name is made. With neither, the console's own choice
+   * stands: the merchant's newest project, or, when they have none yet, a first
+   * project named after this shop.
    */
-  private async chooseLicenseAndConfirm(): Promise<void> {
+  private async chooseProjectAndConfirm(): Promise<void> {
     const connectSubmit = this.page.getByTestId('connect-submit');
     await expect(connectSubmit, "Connect button on the console's connect page").toBeVisible({ timeout: 60_000 });
     expect(new URL(this.page.url()).pathname, "the console's connect page").toBe('/connect');
 
-    if (cfg.paymenthood.licenseId) {
-      // The console writes a license id in lower case.
-      await this.page.getByTestId(`connect-license-${cfg.paymenthood.licenseId.toLowerCase()}`).check();
-    } else if (cfg.paymenthood.newLicenseName) {
-      await this.page.getByTestId('connect-license-new').check();
+    if (cfg.paymenthood.projectId) {
+      // The console writes a project id in lower case.
+      await this.page.getByTestId(`connect-project-${cfg.paymenthood.projectId.toLowerCase()}`).check();
+    } else if (cfg.paymenthood.newProjectName) {
+      await this.page.getByTestId('connect-project-new').check();
       // The test id may sit on the field's <input> or on an element around it.
       await this.page
-        .locator('input[data-testid="connect-new-license-name"], [data-testid="connect-new-license-name"] input')
+        .locator('input[data-testid="connect-new-project-name"], [data-testid="connect-new-project-name"] input')
         .first()
-        .fill(cfg.paymenthood.newLicenseName);
+        .fill(cfg.paymenthood.newProjectName);
     }
 
     await connectSubmit.click();

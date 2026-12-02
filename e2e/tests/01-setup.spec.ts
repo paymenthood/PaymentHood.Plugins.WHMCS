@@ -7,13 +7,13 @@ import { getGatewaySetting, isGatewayActivated } from '../utils/db.js';
 /**
  * Step 1–3 of the user's goal: install the plugin on the local server and
  * complete the setup (activate the gateway and its connection addon, then connect
- * WHMCS to a PaymentHood license against the real sandbox).
+ * WHMCS to a PaymentHood project against the real sandbox).
  *
  * File installation itself is done by `npm run deploy` (copies plugin files into
  * WHMCS_ROOT). This spec drives the WHMCS-admin side of the setup.
  */
 test.describe('Setup: install & connect PaymentHood gateway', () => {
-  test('admin connects WHMCS to a PaymentHood license via PaymentHood Console (sandbox)', async ({ page }) => {
+  test('admin connects WHMCS to a PaymentHood project via PaymentHood Console (sandbox)', async ({ page }) => {
     const admin = new AdminPage(page);
     const connection = new GatewayActivationPage(page);
 
@@ -21,12 +21,12 @@ test.describe('Setup: install & connect PaymentHood gateway', () => {
     await admin.activateGatewayModule();
     await admin.activateConnectAddon();
 
-    // Start the connect in WHMCS, choose the license on the real PaymentHood console, come back.
+    // Start the connect in WHMCS, choose the project on the real PaymentHood console, come back.
     await connection.connect();
 
-    // Confirm the connection in the UI: the license, and its two apps, as text.
+    // Confirm the connection in the UI: the project, and its two apps, as text.
     await expect(page.getByTestId('paymenthood-connected')).toBeVisible();
-    await expect(page.getByTestId('paymenthood-license-id')).toHaveText(
+    await expect(page.getByTestId('paymenthood-project-id')).toHaveText(
       /^[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}$/i,
     );
     await expect(page.getByTestId('paymenthood-live-app-id')).not.toBeEmpty();
@@ -35,8 +35,8 @@ test.describe('Setup: install & connect PaymentHood gateway', () => {
     // And, if DB verification is enabled, confirm what was stored too.
     if (cfg.db.enabled) {
       expect(await isGatewayActivated(), 'tblpaymentgateways activated flag should be 1').toBe(true);
-      expect(await getGatewaySetting('licenseId'), 'the stored license is the one the page shows').toBe(
-        await connection.connectedLicenseId(),
+      expect(await getGatewaySetting('projectId'), 'the stored project is the one the page shows').toBe(
+        await connection.connectedProjectId(),
       );
     }
   });

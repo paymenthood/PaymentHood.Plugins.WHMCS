@@ -45,7 +45,7 @@ function paymenthood_MetaData()
 
 function paymenthood_config()
 {
-    // Whether this WHMCS is connected to a PaymentHood license
+    // Whether this WHMCS is connected to a PaymentHood project
     $activated = Capsule::table('tblpaymentgateways')
         ->where('gateway', paymenthood_GATEWAY)
         ->where('setting', 'activated')
@@ -79,10 +79,10 @@ function paymenthood_config()
 
     $inactiveState = PaymentHoodHandler::refreshAppInactiveState();
     if (!empty($inactiveState['isInactive'])) {
-        $config['licenseStatus'] = [
-            'FriendlyName' => 'License Status',
+        $config['projectStatus'] = [
+            'FriendlyName' => 'Project Status',
             'Type' => 'system',
-            'Description' => paymenthood_getInactiveLicenseNotice($inactiveState),
+            'Description' => paymenthood_getInactiveProjectNotice($inactiveState),
         ];
     }
 
@@ -113,22 +113,22 @@ function paymenthood_config()
     return $config;
 }
 
-function paymenthood_getInactiveLicenseNotice(array $inactiveState)
+function paymenthood_getInactiveProjectNotice(array $inactiveState)
 {
     $appId = isset($inactiveState['appId']) ? trim((string) $inactiveState['appId']) : '';
     $message = isset($inactiveState['message']) ? trim((string) $inactiveState['message']) : '';
     $detectedAt = isset($inactiveState['detectedAt']) ? trim((string) $inactiveState['detectedAt']) : '';
-    $renewUrl = PaymentHoodHandler::getManageLicensesUrl($appId);
+    $renewUrl = PaymentHoodHandler::getManageProjectsUrl($appId);
 
     $html = '<div style="padding:12px 14px;border:1px solid #f5c2c7;background:#fff3f3;color:#842029;border-radius:6px;">';
-    $html .= '<div style="font-weight:bold;margin-bottom:6px;">PaymentHood license expired</div>';
-    $html .= '<div>Your PaymentHood app is inactive. Renew the license to restore checkout and admin actions.</div>';
+    $html .= '<div style="font-weight:bold;margin-bottom:6px;">PaymentHood project expired</div>';
+    $html .= '<div>Your PaymentHood app is inactive. Renew the project to restore checkout and admin actions.</div>';
 
     if ($renewUrl) {
         $html .= '<div style="margin-top:12px;">'
             . '<a href="' . htmlspecialchars($renewUrl) . '" target="_blank" rel="noopener" '
             . 'style="padding:8px 16px;background:#dc3545;color:white;border-radius:4px;text-decoration:none;display:inline-block;">'
-            . 'Renew PaymentHood License'
+            . 'Renew PaymentHood Project'
             . '</a></div>';
     }
 
@@ -138,8 +138,8 @@ function paymenthood_getInactiveLicenseNotice(array $inactiveState)
 }
 
 /**
- * What the gateway's settings page says about the connection: which PaymentHood license this WHMCS is connected to,
- * and the way to the page where it is connected, connected to another license or disconnected.
+ * What the gateway's settings page says about the connection: which PaymentHood project this WHMCS is connected to,
+ * and the way to the page where it is connected, connected to another project or disconnected.
  *
  * It only reads. Showing the settings page starts no connect and makes no state: connecting is an action of the
  * PaymentHood Connection addon's admin page, which WHMCS opens for a signed-in admin only.
@@ -152,7 +152,7 @@ function paymenthood_getConnectionStatus()
         . '<div style="margin-top:12px;">'
         . '<a href="' . htmlspecialchars(PaymentHoodHandler::getConnectionPageUrl()) . '" data-testid="paymenthood-connection-page"
                 style="padding:8px 16px;background:#007bff;color:white;border-radius:4px;text-decoration:none;display:inline-block;">'
-        . ($connection['connected'] ? 'Connect to another license or disconnect' : 'Connect PaymentHood')
+        . ($connection['connected'] ? 'Connect to another project or disconnect' : 'Connect PaymentHood')
         . '</a></div>'
         . '<div style="margin-top:8px;">This opens <strong>Addons &gt; PaymentHood Connection</strong>. If WHMCS says that page is not available, '
         . 'activate the <strong>PaymentHood Connection</strong> addon under System Settings &gt; Addon Modules and give your administrator role access to it.</div>';
@@ -183,7 +183,10 @@ function paymenthood_getManageLiveGatewaysLink()
 function paymenthood_link($params)
 {
     try {
-        if (defined('WHMCS_MAIL') && WHMCS_MAIL) {
+        // WHMCS also draws this link for its mails, in its cron, in the admin area and in API and callback requests.
+        // A payment started there is used by nobody and expires about an hour later, and PaymentHood then refuses
+        // another one for the same invoice, so only a customer's own page may start one; the rest get a plain link.
+        if ((defined('WHMCS_MAIL') && WHMCS_MAIL) || !PaymentHoodHandler::isCustomerPaymentPage()) {
             $systemUrl = rtrim((string) ($params['systemurl'] ?? PaymentHoodHandler::getSystemUrl()), '/');
             $invoiceId = (int) ($params['invoiceid'] ?? 0);
             $invoiceUrl = $invoiceId > 0

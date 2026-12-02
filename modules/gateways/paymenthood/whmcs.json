@@ -2,19 +2,19 @@
   "schema": "1.0",
   "type": "whmcs-gateways",
   "name": "paymenthood",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "license": "proprietary",
   "category": "payment-gateways",
   "description": {
     "name": "PaymentHood",
     "tagline": "One payment integration for WHMCS. Connect 30+ providers and switch between them without changing your store.",
-    "long": "PaymentHood connects WHMCS to 30+ payment providers through a single module. You pick the active provider in the PaymentHood dashboard and WHMCS keeps working unchanged, so changing provider needs no reinstall and no reconfiguration.\n\nCard details are entered on your provider's own certified payment page. They never pass through PaymentHood or your WHMCS server. A WHMCS administrator connects the store to a PaymentHood license from the admin area, and every license has separate sandbox and live apps, so you can test before going live.\n\nOne-time invoices and recurring subscriptions are both supported. Where a provider supports payment agreements, WHMCS renewal invoices are charged automatically and failures are reported back through the standard WHMCS callback, so your existing retry and suspension rules still apply.\n\nPaymentHood charges no percentage and no per-transaction fee. You pay only the processing fees set by your chosen provider.",
+    "long": "PaymentHood connects WHMCS to 30+ payment providers through a single module. You pick the active provider in the PaymentHood dashboard and WHMCS keeps working unchanged, so changing provider needs no reinstall and no reconfiguration.\n\nCard details are entered on your provider's own certified payment page. They never pass through PaymentHood or your WHMCS server. A WHMCS administrator connects the store to a PaymentHood project from the admin area, and every project has separate sandbox and live apps, so you can test before going live.\n\nOne-time invoices and recurring subscriptions are both supported. Where a provider supports payment agreements, WHMCS renewal invoices are charged automatically and failures are reported back through the standard WHMCS callback, so your existing retry and suspension rules still apply.\n\nPaymentHood charges no percentage and no per-transaction fee. You pay only the processing fees set by your chosen provider.",
     "features": [
       "Connect 30+ payment providers through one WHMCS module",
       "Change provider from the PaymentHood dashboard with no WHMCS changes",
       "Automatic renewals - WHMCS subscription invoices charged via provider agreements",
       "Card data entered on the provider's certified page, never on your server",
-      "Admin-only connection to a PaymentHood license, with separate sandbox and live apps",
+      "Admin-only connection to a PaymentHood project, with separate sandbox and live apps",
       "Refunds from the WHMCS admin area, plus a PaymentHood transactions report",
       "No percentage or per-transaction fees from PaymentHood",
       "Compatible with WHMCS 8.0 and later"

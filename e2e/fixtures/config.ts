@@ -48,9 +48,9 @@ export const cfg = {
   paymenthood: {
     merchantEmail: opt('PH_MERCHANT_EMAIL'),
     merchantPass: opt('PH_MERCHANT_PASSWORD'),
-    // Which license to connect to on the console; both blank leaves the console's own choice.
-    licenseId: opt('PH_LICENSE_ID'),
-    newLicenseName: opt('PH_NEW_LICENSE_NAME'),
+    // Which project to connect to on the console; both blank leaves the console's own choice.
+    projectId: opt('PH_PROJECT_ID'),
+    newProjectName: opt('PH_NEW_PROJECT_NAME'),
     card: {
       number: opt('PH_CARD_NUMBER', '4111111111111111'),
       exp: opt('PH_CARD_EXP', '12/30'),
@@ -71,5 +71,5 @@ export const cfg = {
 
 export const GATEWAY = 'paymenthood';
 
-/** The addon module whose admin page connects WHMCS to a PaymentHood license. */
+/** The addon module whose admin page connects WHMCS to a PaymentHood project. */
 export const CONNECT_ADDON = 'paymenthoodconnect';
