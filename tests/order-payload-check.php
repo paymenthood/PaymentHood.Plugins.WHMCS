@@ -1,7 +1,7 @@
 <?php
-// Plain-PHP checks for the order the handler sends PaymentHood with a payment: every item's category must be one
-// PaymentHood accepts, or it refuses the whole payment (400) and the customer cannot pay. No WHMCS and no network:
-// the invoice is in the stand-in database of tests/support/fake-whmcs.php.
+// Plain-PHP checks for what a payment's order says it is for (its description, which PaymentHood's payment page shows):
+// the invoice's first line that says something, its description or else its type. No WHMCS and no network: the invoice
+// is in the stand-in database of tests/support/fake-whmcs.php.
 //   php tests/order-payload-check.php
 // Exits 1 when an expectation failed.
 
@@ -25,43 +25,36 @@ function expectSame(string $name, $expected, $actual): void
     echo "ok    $name\n";
 }
 
-/** PaymentProviderCustomerOrderItemCategory on PaymentHood's side. */
-const ACCEPTED_CATEGORIES = ['DigitalGoods', 'PhysicalGoods'];
-
-/** The order the handler builds for an invoice with one line of each given WHMCS item type. */
-function buildOrder(array $itemTypes): array
+/** The order's description for an invoice of these lines, each [description, type, amount]. */
+function describe(array $lines): ?string
 {
     Capsule::$tables = [];
-    $total = 0.0;
-    foreach ($itemTypes as $index => $type) {
+    foreach ($lines as $index => [$description, $type, $amount]) {
         $id = $index + 1;
-        Capsule::$tables['tblinvoiceitems'][$id] = (object) [
-            'id' => $id, 'invoiceid' => 7, 'type' => $type, 'relid' => $id,
-            'description' => "$type line", 'amount' => '10.00', 'taxed' => '0',
-        ];
-        $total += 10.0;
+        Capsule::$tables['tblinvoiceitems'][$id] = (object) ['id' => $id, 'invoiceid' => 7, 'type' => $type, 'relid' => $id,
+            'description' => $description, 'amount' => $amount, 'taxed' => '0'];
     }
-    Capsule::$tables['tblinvoices'][7] = (object) [
-        'id' => 7, 'subtotal' => $total, 'tax' => 0, 'tax2' => 0, 'credit' => 0, 'total' => $total,
-    ];
+    Capsule::$tables['tblinvoiceitems'][99] = (object) ['id' => 99, 'invoiceid' => 8, 'type' => 'Hosting', 'relid' => 1,
+        'description' => 'Another invoice\'s line', 'amount' => '1.00', 'taxed' => '0'];
 
-    $build = new ReflectionMethod(PaymentHoodHandler::class, 'buildCustomerOrderPayload');
-    $build->setAccessible(true);
+    $method = new ReflectionMethod(PaymentHoodHandler::class, 'orderDescription');
+    $method->setAccessible(true);
 
-    return $build->invoke(null, 1, 7, 'USD', $total, ['clientdetails' => ['userid' => 1, 'email' => 'buyer@example.com']]);
+    return $method->invoke(null, 7);
 }
 
-$whmcsItemTypes = ['AddFunds', 'Hosting', 'Domain', 'DomainRegister', 'Addon', 'Upgrade', 'Item', 'Invoice', 'LateFee', ''];
-$order = buildOrder($whmcsItemTypes);
+expectSame("the invoice's first line's description", 'Annual plan',
+    describe([['Annual plan', 'Hosting', '10.00'], ['Setup', 'Item', '5.00']]));
+expectSame('trimmed', 'Annual plan', describe([["  Annual plan\n", 'Hosting', '10.00']]));
+expectSame('a line with no description and no amount is skipped', 'Setup',
+    describe([['', 'Hosting', '0.00'], ['Setup', 'Item', '5.00']]));
+expectSame('one with no description but an amount says its type', 'AddFunds', describe([['', 'AddFunds', '10.00']]));
+expectSame('or "Item", where it has no type either', 'Item', describe([['', '', '10.00']]));
+expectSame('an invoice with no line has none, never another invoice\'s', null, describe([]));
 
-expectSame('one item per invoice line', count($whmcsItemTypes), count($order['items'] ?? []));
-foreach ($order['items'] ?? [] as $index => $item) {
-    $type = $whmcsItemTypes[$index] !== '' ? $whmcsItemTypes[$index] : '(no type)';
-    expectSame("$type line has a category PaymentHood accepts", true, in_array($item['category'] ?? null, ACCEPTED_CATEGORIES, true));
-}
-
-$addFunds = buildOrder(['AddFunds']);
-expectSame('an Add Funds invoice is digital goods', 'DigitalGoods', $addFunds['items'][0]['category'] ?? null);
+Capsule::$failingTables = ['tblinvoiceitems'];
+expectSame('nor one whose lines could not be read', null, describe([['Annual plan', 'Hosting', '10.00']]));
+Capsule::$failingTables = [];
 
 echo $failures === 0 ? "\nAll checks passed.\n" : "\n$failures check(s) failed.\n";
 exit($failures === 0 ? 0 : 1);

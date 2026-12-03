@@ -231,11 +231,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             'error' => 'Missing profileId'
         ]);
     } catch (\Throwable $e) {
+        // Its class and message: a trace holds the arguments of every call, a key among them.
         PaymentHoodHandler::safeLogModuleCall('get_payment_profiles_post_error', [], [
+            'class' => get_class($e),
             'error' => $e->getMessage(),
             'file' => $e->getFile(),
             'line' => $e->getLine(),
-        ], $e->getTraceAsString());
+        ]);
 
         $paymenthoodRespond(500, [
             'success' => false,
@@ -251,18 +253,24 @@ try {
     $appId = $credentials['appId'] ?? null;
     $token = $credentials['token'] ?? null;
     
-    if (empty($appId) || empty($token)) {
+    // A store not connected, or connected before 1.5.0 (a version 1 token, which PaymentHood no longer takes), calls nothing.
+    if (empty($appId) || !PaymentHoodV2::isKey($token)) {
         $paymenthoodRespond(400, [
             'success' => false,
             'error' => 'PaymentHood not configured'
         ]);
     }
     
-    $url = PaymentHoodHandler::paymenthood_getPaymentAppBaseUrl() . "/apps/{$appId}/payment-profiles/payment-checkout-methods";
+    // The console API's list, read with the shop's key (its profiles.read scope): the merchant API's own list of gateways
+    // (GET /v2/apps/{appId}/payment-profiles) has no icons and no checkout groups, which this list shows.
+    $url = PaymentHoodHandler::paymenthood_getPaymentAppBaseUrl() . '/apps/' . rawurlencode((string) $appId)
+        . '/payment-profiles/payment-checkout-methods';
 
     $ch = curl_init($url);
     curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
     curl_setopt($ch, CURLOPT_HTTPGET, true);
+    curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, PaymentHoodV2::CONNECT_TIMEOUT);
+    curl_setopt($ch, CURLOPT_TIMEOUT, PaymentHoodV2::TIMEOUT);
     curl_setopt($ch, CURLOPT_HTTPHEADER, [
         "Authorization: Bearer {$token}",
         'Accept: application/json',
@@ -404,10 +412,11 @@ try {
     ]);
 } catch (\Throwable $e) {
     PaymentHoodHandler::safeLogModuleCall('get_payment_profiles_ajax_error', [], [
+        'class' => get_class($e),
         'error' => $e->getMessage(),
         'file' => $e->getFile(),
         'line' => $e->getLine(),
-    ], $e->getTraceAsString());
+    ]);
 
     $paymenthoodRespond(500, [
         'success' => false,

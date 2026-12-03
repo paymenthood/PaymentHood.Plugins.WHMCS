@@ -56,17 +56,35 @@ function request(string $method, array $get = [], array $post = []): void
     $_POST = $post;
 }
 
-/** The answer of POST /api/projects/{id}/connections for a project, as the API sends it. */
-function connectionAnswer(string $projectId, string $projectName, string $tag): string
+/** An app's key as a connect answers it: a v2 key ("ph_..."), or a version 1 token, as PaymentHood gave before 1.5.0. */
+function appKey(string $kind, string $tag, int $apiVersion = 2): string
 {
-    return json_encode([
-        'projectId' => $projectId,
-        'projectName' => $projectName,
-        'apps' => [
-            ['appId' => "app-$tag", 'authorizationCode' => "KEY.live.$tag", 'webhookSigningSecret' => "whsec_live_$tag", 'isSandbox' => false],
-            ['appId' => "app-{$tag}_sandbox", 'authorizationCode' => "KEY.sandbox.$tag", 'webhookSigningSecret' => "whsec_sandbox_$tag", 'isSandbox' => true],
-        ],
-    ]);
+    return $apiVersion === 2 ? "ph_{$kind}_KEY.$tag" : "KEY.$kind.$tag";
+}
+
+/** The id of a project's shop in one of its apps. */
+function shopId(string $kind, string $tag): string
+{
+    return str_repeat($tag, 8) . ($kind === 'live' ? '-1111-4111-8111-' : '-2222-4222-8222-') . str_repeat($tag, 12);
+}
+
+/** The answer of POST /api/projects/{id}/connections for a project, as the API sends it. */
+function connectionAnswer(string $projectId, string $projectName, string $tag, int $apiVersion = 2): string
+{
+    $apps = [];
+    foreach (['live' => "app-$tag", 'sandbox' => "app-{$tag}_sandbox"] as $kind => $appId) {
+        $key = appKey($kind, $tag, $apiVersion);
+        $apps[] = [
+            'appId' => $appId,
+            'shopId' => shopId($kind, $tag),
+            'authorizationCode' => $key,
+            'apiKey' => $apiVersion === 2 ? $key : null,
+            'webhookSigningSecret' => "whsec_{$kind}_$tag",
+            'isSandbox' => $kind === 'sandbox',
+        ];
+    }
+
+    return json_encode(['projectId' => $projectId, 'projectName' => $projectName, 'apps' => $apps]);
 }
 
 /** Stands in for PaymentHood: records every call and answers it. */
@@ -78,8 +96,8 @@ final class FakePaymentHood
     /** @var array The answer to the next POST .../connections. */
     public $connectReply = ['httpCode' => 500, 'body' => '', 'error' => ''];
 
-    /** @var array<string, array> Answers to PATCH /apps/{appId}, by app id; 200 when not named. */
-    public $patchReplies = [];
+    /** @var array<string, array> Answers to a call of an app (an event subscription, a PATCH), by app id; 200 when not named. */
+    public $appReplies = [];
 
     /** @var array[] What the session held as the pending connect while .../connections was being called. */
     public $pendingDuringConnect = [];
@@ -100,8 +118,8 @@ final class FakePaymentHood
             return $this->connectReply;
         }
 
-        $appId = substr($url, strrpos($url, '/') + 1);
-        return $this->patchReplies[$appId] ?? ['httpCode' => 200, 'body' => '{}', 'error' => ''];
+        $appId = preg_match('~/apps/([^/]+)~', $url, $match) === 1 ? $match[1] : '';
+        return $this->appReplies[$appId] ?? ['httpCode' => 200, 'body' => '{}', 'error' => ''];
     }
 
     public function count(string $urlPart): int
@@ -276,20 +294,26 @@ expectSame('the admin folder is the one WHMCS is set to', 'secureadmin', Payment
 echo "-- PaymentHood's answer\n";
 
 $answer = json_decode(connectionAnswer($projectA, ' My shop ', 'a'), true);
-expectSame('a complete answer is taken whole', [
+expectSame('a complete answer of v2 keys is taken whole, with each key\'s shop', [
     'projectId' => $projectA,
     'projectName' => 'My shop',
-    'live' => ['appId' => 'app-a', 'token' => 'KEY.live.a', 'signingSecret' => 'whsec_live_a'],
-    'sandbox' => ['appId' => 'app-a_sandbox', 'token' => 'KEY.sandbox.a', 'signingSecret' => 'whsec_sandbox_a'],
+    'live' => ['appId' => 'app-a', 'token' => 'ph_live_KEY.a', 'shopId' => shopId('live', 'a'), 'signingSecret' => 'whsec_live_a'],
+    'sandbox' => ['appId' => 'app-a_sandbox', 'token' => 'ph_sandbox_KEY.a', 'shopId' => shopId('sandbox', 'a'), 'signingSecret' => 'whsec_sandbox_a'],
 ], PaymentHoodConnection::parseConnection($answer, $projectA));
 
+expectSame('an answer of version 1 tokens is refused, as PaymentHood takes them no more', null,
+    PaymentHoodConnection::parseConnection(json_decode(connectionAnswer($projectA, 'My shop', 'a', 1), true), $projectA));
+
 $pascal = ['ProjectId' => strtoupper($projectA), 'ProjectName' => 'P', 'Apps' => [
-    ['AppId' => 'l', 'AuthorizationCode' => 'kl', 'IsSandbox' => false],
-    ['AppId' => 's', 'AuthorizationCode' => 'ks', 'IsSandbox' => true],
+    ['AppId' => 'l', 'AuthorizationCode' => 'ph_live_kl', 'IsSandbox' => false, 'ShopId' => strtoupper(shopId('live', 'a')),
+        'WebhookSigningSecret' => 'whsec_l'],
+    ['AppId' => 's', 'AuthorizationCode' => 'ph_sandbox_ks', 'IsSandbox' => true, 'ShopId' => shopId('sandbox', 'a'),
+        'WebhookSigningSecret' => 'whsec_s'],
 ]];
 $parsedPascal = PaymentHoodConnection::parseConnection($pascal, $projectA);
-expectTrue('field names are read whatever their case, and a missing signing secret is an empty one',
-    $parsedPascal !== null && $parsedPascal['projectId'] === $projectA && $parsedPascal['live']['signingSecret'] === '');
+expectTrue('field names are read whatever their case, and a shop\'s id is kept in lower case',
+    $parsedPascal !== null && $parsedPascal['projectId'] === $projectA && $parsedPascal['live']['signingSecret'] === 'whsec_l'
+    && $parsedPascal['live']['shopId'] === shopId('live', 'a'));
 
 $broken = function (callable $change) use ($answer, $projectA) {
     $copy = $answer;
@@ -314,6 +338,18 @@ expectSame('one app given as both the live and the sandbox one is refused', null
     $broken(function (&$a) { $a['apps'][1]['appId'] = $a['apps'][0]['appId']; }));
 expectSame('a key that would add a header is refused', null,
     $broken(function (&$a) { $a['apps'][0]['authorizationCode'] = "k\r\nX-Injected: 1"; }));
+expectSame('a key without its shop is refused, as its events could not be subscribed', null,
+    $broken(function (&$a) { unset($a['apps'][1]['shopId']); }));
+expectSame('a key whose shop is not a GUID is refused', null, $broken(function (&$a) { $a['apps'][0]['shopId'] = 'shop/../x'; }));
+expectSame('a key without its signing secret is refused, as no event of its shop could be checked', null,
+    $broken(function (&$a) { $a['apps'][0]['webhookSigningSecret'] = ''; }));
+expectSame('a sandbox key given for the live app is refused', null,
+    $broken(function (&$a) { $a['apps'][0]['authorizationCode'] = 'ph_sandbox_KEY.a'; }));
+expectSame('so is a live key for the sandbox app', null,
+    $broken(function (&$a) { $a['apps'][1]['authorizationCode'] = 'ph_live_KEY.a'; }));
+expectSame('and a key that is its prefix alone', null, $broken(function (&$a) { $a['apps'][1]['authorizationCode'] = 'ph_sandbox_'; }));
+expectSame('a version 1 token beside a key is refused', null,
+    $broken(function (&$a) { $a['apps'][1]['authorizationCode'] = 'KEY.sandbox.a'; }));
 
 expectSame('401 is a code that ran out', 'code_expired', PaymentHoodConnection::failureNotice(401, ''));
 expectSame('403 is a code that was refused', 'code_refused', PaymentHoodConnection::failureNotice(403, ''));
@@ -343,9 +379,12 @@ expectTrue('blanked first and cut afterwards, none of it is left',
     strpos(substr(PaymentHoodHandler::redactSecrets($appJson), 0, $cutInTheToken), '0123456789abcdef') === false);
 $connectionJson = connectionAnswer($projectA, 'My shop', 'a') . ' {"CodeVerifier" : "v\"x", "webhookAuthorizationHeaderParameter":null}';
 $redacted = PaymentHoodHandler::redactSecrets($connectionJson);
-expectTrue('keys, signing secrets and a verifier are blanked, whatever the case of the name',
+expectTrue('keys (v2\'s apiKey too), signing secrets and a verifier are blanked, whatever the case of the name',
     strpos($redacted, 'KEY.') === false && strpos($redacted, 'whsec_') === false && strpos($redacted, 'v\"x') === false
     && strpos($redacted, '"projectName":"My shop"') !== false);
+$subscriptionJson = '{"url":"https://shop.example.com/x","authorizationHeaderScheme":"Bearer","authorizationHeaderParameter":"0123456789abcdef"}';
+expectTrue('so is the token of a v2 event subscription',
+    strpos(PaymentHoodHandler::redactSecrets($subscriptionJson), '0123456789abcdef') === false);
 
 echo "-- the page, not connected\n";
 
@@ -403,8 +442,12 @@ expectSame('and the return address: the System URL (in https), WHMCS\'s admin fo
     . $pending['state'], $consoleQuery['returnUrl'] ?? null);
 expectTrue('the verifier is not in the address', strpos($redirect, $pending['codeVerifier']) === false);
 expectTrue('nothing a visitor can set made it into the address', strpos($redirect, 'evil') === false);
-expectTrue('nothing but the two parameters is sent: no projectId, no grantAuthorization',
-    array_keys($consoleQuery) === ['returnUrl', 'codeChallenge']);
+expectSame('nothing but these three parameters is sent, the third asking for keys of the merchant API v2: no projectId, no grantAuthorization',
+    [['returnUrl', 'codeChallenge', 'apiVersion'], '2'], [array_keys($consoleQuery), $consoleQuery['apiVersion'] ?? null]);
+
+// The System URL in https from here on, as a store's is: the events are posted to it.
+Capsule::table('tblconfiguration')->where('setting', 'SystemURL')->update(['value' => 'https://shop.example.com/whmcs/']);
+$eventsUrl = 'https://shop.example.com/whmcs/modules/gateways/callback/paymenthood.php';
 
 $replaced = $pending;
 $pending = startConnect($admin)['pending'];
@@ -467,7 +510,7 @@ echo "-- the callback: a first connect\n";
 $paymentHood = new FakePaymentHood();
 $pending = startConnect($admin)['pending'];
 $paymentHood->connectReply = ['httpCode' => 200, 'body' => connectionAnswer($projectA, 'My shop', 'a'), 'error' => ''];
-array_push($secrets, 'KEY.live.a', 'KEY.sandbox.a', 'whsec_live_a', 'whsec_sandbox_a');
+array_push($secrets, 'ph_live_KEY.a', 'ph_sandbox_KEY.a', 'whsec_live_a', 'whsec_sandbox_a');
 callbackRequest($pending['state'], ['projectId' => $projectA, 'authorizationCode' => $code]);
 $_SESSION['somethingOfWhmcs'] = 'kept';
 expectSame('a complete answer connects', ['notice' => 'connected'], paymenthoodconnect_callback($admin, $paymentHood));
@@ -477,20 +520,23 @@ expectSame('the call is POST /api/projects/{projectId}/connections on the consol
     ['POST', 'https://console-api.paymenthood.com/api/projects/' . $projectA . '/connections'], [$call['method'], $call['url']]);
 expectSame('with the console\'s code as the bearer token',
     ['Authorization: Bearer ' . $code, 'Content-Type: application/json', 'Accept: application/json'], $call['headers']);
-expectSame('and the verifier as its body', ['codeVerifier' => $pending['codeVerifier']], json_decode($call['body'], true));
+expectSame('and the verifier and the API version asked for as its body', ['codeVerifier' => $pending['codeVerifier'], 'apiVersion' => 2],
+    json_decode($call['body'], true));
 expectSame('the pending connect was gone before PaymentHood was called, from the stored session too',
     [['inMemory' => null, 'sessionFileRead' => true, 'inSessionFile' => false]], $paymentHood->pendingDuringConnect);
 expectSame('the rest of the session lived through that', [$admin, 'kept'], [$_SESSION['adminid'] ?? null, $_SESSION['somethingOfWhmcs'] ?? null]);
 
 $webhookTokenA = (string) Capsule::setting('webhookToken');
 $secrets[] = $webhookTokenA;
-expectSame('the project, both apps, both keys, both signing secrets and the webhook token are stored together', sorted($freshGateway + [
+expectSame('the project, both apps, both keys, both shops, both signing secrets and the webhook token are stored together', sorted($freshGateway + [
     'IsSandboxActivated' => 'on',
     'LiveAppId' => 'app-a',
-    'LiveAppToken' => 'KEY.live.a',
+    'LiveAppToken' => 'ph_live_KEY.a',
+    'LiveShopId' => shopId('live', 'a'),
     'LiveWebhookSigningSecret' => 'whsec_live_a',
     'SandboxAppId' => 'app-a_sandbox',
-    'SandboxAppToken' => 'KEY.sandbox.a',
+    'SandboxAppToken' => 'ph_sandbox_KEY.a',
+    'SandboxShopId' => shopId('sandbox', 'a'),
     'SandboxWebhookSigningSecret' => 'whsec_sandbox_a',
     'activated' => '1',
     'projectId' => $projectA,
@@ -500,23 +546,27 @@ expectSame('the project, both apps, both keys, both signing secrets and the webh
 expectTrue('a shop connected for the first time starts in sandbox mode, as it always did', PaymentHoodHandler::isSandboxModeEnabled());
 expectTrue('the webhook token is 64 hex characters', preg_match('/\A[0-9a-f]{64}\z/', $webhookTokenA) === 1);
 
-$toLive = $paymentHood->to('/apps/app-a');
-$toSandbox = $paymentHood->to('/apps/app-a_sandbox');
-expectSame('each app is told the webhook token with its own key: the live app',
-    ['PATCH', 'https://console-api.paymenthood.com/api/apps/app-a', 'Authorization: Bearer KEY.live.a',
-        ['webhookAuthorizationHeaderScheme' => ['value' => 'Bearer'], 'webhookAuthorizationHeaderParameter' => ['value' => $webhookTokenA]]],
-    [$toLive['method'], $toLive['url'], $toLive['headers'][0], json_decode($toLive['body'], true)]);
-expectSame('and the sandbox app',
-    ['PATCH', 'https://console-api.paymenthood.com/api/apps/app-a_sandbox', 'Authorization: Bearer KEY.sandbox.a', $webhookTokenA],
-    [$toSandbox['method'], $toSandbox['url'], $toSandbox['headers'][0], json_decode($toSandbox['body'], true)['webhookAuthorizationHeaderParameter']['value']]);
-expectSame('three calls in all: the connect and the two apps', 3, count($paymentHood->requests));
+$toLive = $paymentHood->to('/apps/app-a/shops/' . shopId('live', 'a') . '/event-subscription');
+$toSandbox = $paymentHood->to('/apps/app-a_sandbox/shops/' . shopId('sandbox', 'a') . '/event-subscription');
+expectSame('each shop is subscribed to its events with its app\'s key, the callback\'s address and the webhook token: the live app\'s',
+    ['PUT', 'https://console-api.paymenthood.com/api/apps/app-a/shops/' . shopId('live', 'a') . '/event-subscription',
+        'Authorization: Bearer ph_live_KEY.a',
+        ['url' => $eventsUrl, 'authorizationHeaderScheme' => 'Bearer', 'authorizationHeaderParameter' => $webhookTokenA]],
+    [$toLive['method'] ?? null, $toLive['url'] ?? null, $toLive['headers'][0] ?? null, json_decode($toLive['body'] ?? '', true)]);
+expectSame('and the sandbox app\'s',
+    ['PUT', 'Authorization: Bearer ph_sandbox_KEY.a',
+        ['url' => $eventsUrl, 'authorizationHeaderScheme' => 'Bearer', 'authorizationHeaderParameter' => $webhookTokenA]],
+    [$toSandbox['method'] ?? null, $toSandbox['headers'][0] ?? null, json_decode($toSandbox['body'] ?? '', true)]);
+expectSame('three calls in all: the connect and the two shops, no PATCH of an app', [3, 0],
+    [count($paymentHood->requests), count(array_filter($paymentHood->requests, function ($made) { return $made['method'] === 'PATCH'; }))]);
 expectSame('the invoice custom fields are there', 3, count(Capsule::$tables['tblcustomfields'] ?? []));
 
 $credentials = PaymentHoodHandler::getGatewayCredentials();
-expectSame('the gateway now pays with the sandbox app of that project',
-    ['app-a_sandbox', 'KEY.sandbox.a', $webhookTokenA, true],
-    [$credentials['appId'], $credentials['token'], $credentials['webhookToken'], $credentials['useSandbox']]);
-expectSame('and checks its webhooks with that app\'s signing secret', 'whsec_sandbox_a', PaymentHoodHandler::getWebhookSigningSecret());
+expectSame('the gateway now pays with the sandbox app of that project, by its v2 key',
+    ['app-a_sandbox', 'ph_sandbox_KEY.a', $webhookTokenA, true, true],
+    [$credentials['appId'], $credentials['token'], $credentials['webhookToken'], $credentials['useSandbox'], PaymentHoodV2::isKey($credentials['token'])]);
+expectSame('and checks each app\'s events with its signing secret', ['whsec_live_a', 'whsec_sandbox_a'],
+    array_column(PaymentHoodV2::connection()['apps'], 'signingSecret'));
 
 echo "-- the gateway module, as a public page loads it\n";
 
@@ -544,8 +594,8 @@ expectTrue('it says which mode is in use', strpos($connectedPage, 'Sandbox (test
 expectTrue('it offers to connect to another project and to disconnect',
     strpos($connectedPage, 'Connect to another project</button>') !== false && strpos($connectedPage, 'data-testid="paymenthood-disconnect"') !== false);
 expectTrue('it says that the connect went through', strpos($connectedPage, 'data-testid="paymenthood-notice"') !== false);
-expectTrue('it keeps the console links', strpos($connectedPage, 'https://console.paymenthood.com/app-a/gateways') !== false
-    && strpos($connectedPage, 'https://console.paymenthood.com/app-a_sandbox/gateways') !== false);
+expectTrue('it keeps the console links, to the apps\' gateways', strpos($connectedPage, 'https://console.paymenthood.com/apps/app-a/gateways') !== false
+    && strpos($connectedPage, 'https://console.paymenthood.com/apps/app-a_sandbox/gateways') !== false);
 
 // Not paymenthood_config(): with a connection stored it asks PaymentHood whether the app is active.
 $settingsPage = paymenthood_getConnectionStatus();
@@ -563,7 +613,7 @@ $pending = startConnect($admin)['pending'];
 $incomplete = json_decode(connectionAnswer($projectB, 'Other shop', 'b'), true);
 unset($incomplete['apps'][0]);
 $paymentHood->connectReply = ['httpCode' => 200, 'body' => json_encode($incomplete), 'error' => ''];
-array_push($secrets, 'KEY.live.b', 'KEY.sandbox.b', 'whsec_live_b', 'whsec_sandbox_b');
+array_push($secrets, 'ph_live_KEY.b', 'ph_sandbox_KEY.b', 'whsec_live_b', 'whsec_sandbox_b');
 callbackRequest($pending['state'], ['projectId' => $projectB, 'authorizationCode' => $code]);
 expectSame('an answer of another project that lacks its live app connects nothing', ['notice' => 'incomplete_answer'],
     paymenthoodconnect_callback($admin, $paymentHood));
@@ -584,12 +634,12 @@ echo "-- a connect to another project\n";
 // The shop went live since its first connect.
 Capsule::table('tblpaymentgateways')->where('setting', 'IsSandboxActivated')->update(['value' => '']);
 $paymentHood = new FakePaymentHood();
-$paymentHood->patchReplies['app-b'] = ['httpCode' => 500, 'error' => '',
-    'body' => '{"message":"down","webhookSettings":{"webhookAuthorizationHeaderParameter":"' . $webhookTokenA . '"}}'];
+$paymentHood->appReplies['app-b'] = ['httpCode' => 500, 'error' => '',
+    'body' => '{"status":500,"code":"internalError","url":"x","authorizationHeaderParameter":"' . $webhookTokenA . '"}'];
 $pending = startConnect($admin)['pending'];
 $paymentHood->connectReply = ['httpCode' => 200, 'body' => connectionAnswer($projectB, 'Other shop', 'b'), 'error' => ''];
 callbackRequest($pending['state'], ['projectId' => $projectB, 'authorizationCode' => $code]);
-expectSame('it connects, and says so when an app could not be told the webhook token', ['notice' => 'connected_webhook_failed'],
+expectSame('it connects, and says which app\'s shop could not be subscribed to its events', ['notice' => 'connected_events_failed_live'],
     paymenthoodconnect_callback($admin, $paymentHood));
 
 $webhookTokenB = (string) Capsule::setting('webhookToken');
@@ -602,10 +652,12 @@ foreach ($paymentHood->requests as $made) {
 expectTrue('the first project\'s webhook token is sent to no app of the second', !$sentOldToken && $paymentHood->count('/apps/') === 2);
 expectSame('nothing of the first project is left beside the second', sorted([
     'LiveAppId' => 'app-b',
-    'LiveAppToken' => 'KEY.live.b',
+    'LiveAppToken' => 'ph_live_KEY.b',
+    'LiveShopId' => shopId('live', 'b'),
     'LiveWebhookSigningSecret' => 'whsec_live_b',
     'SandboxAppId' => 'app-b_sandbox',
-    'SandboxAppToken' => 'KEY.sandbox.b',
+    'SandboxAppToken' => 'ph_sandbox_KEY.b',
+    'SandboxShopId' => shopId('sandbox', 'b'),
     'SandboxWebhookSigningSecret' => 'whsec_sandbox_b',
     'projectId' => $projectB,
     'projectName' => 'Other shop',
@@ -628,6 +680,33 @@ expectSame('the webhook token its apps already know is kept', $webhookTokenB, Ca
 expectSame('a rotated signing secret is fetched', 'whsec_live_b_rotated', Capsule::setting('LiveWebhookSigningSecret'));
 expectSame('the mode stays', '', Capsule::setting('IsSandboxActivated'));
 
+echo "-- a subscription refused at the connect\n";
+
+$inactive = ['httpCode' => 400, 'error' => '', 'body' => '{"status":400,"code":"appInactive","detail":"The app is not active."}'];
+$paymentHood = new FakePaymentHood();
+$paymentHood->appReplies['app-b_sandbox'] = $inactive;
+$pending = startConnect($admin)['pending'];
+$paymentHood->connectReply = ['httpCode' => 200, 'body' => connectionAnswer($projectB, 'Other shop', 'b'), 'error' => ''];
+callbackRequest($pending['state'], ['projectId' => $projectB, 'authorizationCode' => $code]);
+expectSame('the sandbox app\'s shop not subscribed is a failed step, named by its app', ['notice' => 'connected_events_failed_sandbox'],
+    paymenthoodconnect_callback($admin, $paymentHood));
+expectSame('and its refusal as inactive marks nothing: the store is live, its app is the live one', false,
+    PaymentHoodHandler::getAppInactiveState()['isInactive']);
+
+$paymentHood = new FakePaymentHood();
+$paymentHood->appReplies['app-b'] = $inactive;
+$pending = startConnect($admin)['pending'];
+$paymentHood->connectReply = ['httpCode' => 200, 'body' => connectionAnswer($projectB, 'Other shop', 'b'), 'error' => ''];
+callbackRequest($pending['state'], ['projectId' => $projectB, 'authorizationCode' => $code]);
+expectSame('the live app\'s too', ['notice' => 'connected_events_failed_live'], paymenthoodconnect_callback($admin, $paymentHood));
+expectSame('and the app in use refused as inactive is marked so, as any call\'s refusal marks it', true,
+    PaymentHoodHandler::getAppInactiveState()['isInactive']);
+$failedPage = page(['paymenthood_notice' => 'connected_events_failed_live']);
+expectTrue('the page shows it as a failed step, naming the app and where PaymentHood\'s answer is',
+    strpos($failedPage, 'alert-danger') !== false && strpos($failedPage, 'One step of the connect failed') !== false
+    && strpos($failedPage, 'payment events of the live app:') !== false && strpos($failedPage, 'gateway_event_subscription_completed') !== false);
+PaymentHoodHandler::clearAppInactiveState();
+
 echo "-- disconnect\n";
 
 $connectedToB = Capsule::settings();
@@ -645,7 +724,7 @@ expectSame('the shop is no longer connected, and its mode is as it was', ['0', '
 expectSame('a connect that was started is not waiting any more', null, PaymentHoodConnection::readPendingConnect());
 $credentials = PaymentHoodHandler::getGatewayCredentials();
 expectSame('the gateway has nothing to pay with', [null, null, null], [$credentials['appId'], $credentials['token'], $credentials['webhookToken']]);
-expectSame('and no signing secret', '', PaymentHoodHandler::getWebhookSigningSecret());
+expectSame('and no signing secret', ['', ''], array_column(PaymentHoodV2::connection()['apps'], 'signingSecret'));
 
 $disconnectedPage = page(['paymenthood_notice' => 'connected']);
 expectTrue('the page says that nothing is connected, whatever notice a link names',
@@ -690,12 +769,12 @@ foreach ($activatedByOldVersion as $setting => $value) {
 }
 
 $credentials = PaymentHoodHandler::getGatewayCredentials();
-expectSame('it goes on paying with the live app it had, in live mode, without reconnecting',
+expectSame('its connection is read as it is, the live app in live mode',
     ['old-app', 'OLDKEY.live', $oldWebhookToken, false],
     [$credentials['appId'], $credentials['token'], $credentials['webhookToken'], $credentials['useSandbox']]);
-expectSame('and checking webhooks with that app\'s signing secret', 'whsec_old_live', PaymentHoodHandler::getWebhookSigningSecret());
-expectSame('it counts as connected, by its project id alone', [
+expectSame('it counts as connected, by its project id alone, and is to connect again, as PaymentHood takes its tokens no more', [
     'connected' => true,
+    'earlierVersion' => true,
     'projectId' => $projectA,
     'projectName' => '',
     'liveAppId' => 'old-app',
@@ -708,6 +787,9 @@ expectTrue('the pages show the project id in place of the name that is not known
     strpos($updatedPage, 'Connected to project ' . $projectA) !== false && strpos($updatedPage, 'paymenthood-project-name') === false
     && strpos($updatedSettingsPage, 'Connected to project ' . $projectA) !== false
     && strpos($updatedPage, '<code data-testid="paymenthood-live-app-id">old-app</code>') !== false);
+expectTrue('and both say to connect again',
+    strpos($updatedPage, 'data-testid="paymenthood-connect-again"') !== false
+    && strpos($updatedSettingsPage, 'data-testid="paymenthood-connect-again"') !== false);
 expectTrue('and offer to connect to another project and to disconnect, and say the shop is live',
     strpos($updatedPage, 'Connect to another project</button>') !== false && strpos($updatedPage, 'paymenthood-disconnect') !== false
     && strpos($updatedPage, '<td data-testid="paymenthood-mode">Live</td>') !== false);
@@ -731,10 +813,23 @@ $pending = startConnect($admin)['pending'];
 $paymentHood->connectReply = ['httpCode' => 200, 'body' => connectionAnswer($projectA, 'My shop', 'a'), 'error' => ''];
 callbackRequest($pending['state'], ['projectId' => $projectA, 'authorizationCode' => $code]);
 expectSame('connecting it again to its project works', ['notice' => 'connected'], paymenthoodconnect_callback($admin, $paymentHood));
-expectSame('it stays live, keeps the webhook token its apps know, and now has its project\'s name',
-    ['', $oldWebhookToken, 'My shop', 'KEY.live.a'],
+expectSame('it stays live, keeps the webhook token its apps know, and now has its project\'s name and v2 keys',
+    ['', $oldWebhookToken, 'My shop', 'ph_live_KEY.a'],
     [Capsule::setting('IsSandboxActivated'), Capsule::setting('webhookToken'), Capsule::setting('projectName'), Capsule::setting('LiveAppToken')]);
 expectSame('and what else it had set is still there', 'Pay with PaymentHood', Capsule::setting('checkoutMessage'));
+expectSame('and its pages no longer ask to connect again', false, PaymentHoodHandler::getConnection()['earlierVersion']);
+
+echo "-- a PaymentHood that answers version 1 tokens\n";
+
+$paymentHood = new FakePaymentHood();
+$pending = startConnect($admin)['pending'];
+$paymentHood->connectReply = ['httpCode' => 200, 'body' => connectionAnswer($projectA, 'My shop', 'a', 1), 'error' => ''];
+array_push($secrets, 'KEY.live.a', 'KEY.sandbox.a');
+$beforeV1Answer = Capsule::settings();
+callbackRequest($pending['state'], ['projectId' => $projectA, 'authorizationCode' => $code]);
+expectSame('the answer is refused as incomplete', ['notice' => 'incomplete_answer'], paymenthoodconnect_callback($admin, $paymentHood));
+expectSame('and nothing that was stored changes, and nothing is subscribed', [$beforeV1Answer, 0],
+    [Capsule::settings(), $paymentHood->count('/event-subscription')]);
 
 echo "-- the source\n";
 
@@ -789,13 +884,14 @@ expectTrue('there were secrets to look for', count(array_unique($secrets)) > 30)
 expectSame('no state, verifier, code, key, signing secret or webhook token is in the module log or on a page', [], $leaked);
 expectTrue('the module log names no callback address', strpos($log, 'paymenthood_state') === false && strpos($log, 'authorizationCode=') === false);
 $actions = array_count_values(array_column($GLOBALS['paymenthoodTestLog'], 'action'));
-expectSame('the module log does tell what happened: five connects, one disconnect',
-    [5, 1], [$actions['connect_completed'] ?? 0, $actions['connect_disconnected'] ?? 0]);
+expectSame('the module log does tell what happened: seven connects, one disconnect',
+    [7, 1], [$actions['connect_completed'] ?? 0, $actions['connect_disconnected'] ?? 0]);
 expectTrue('and every start and every refusal', ($actions['connect_started'] ?? 0) > 10 && ($actions['connect_refused'] ?? 0) > 10);
 
 // Every reason an action can end with has words for the admin: the ones that were logged above, and the ones
 // PaymentHood's refusals map to.
-$reasons = ['connected', 'connected_webhook_failed', 'disconnected', 'disconnect_failed'];
+$reasons = ['connected', 'connected_events_failed', 'connected_events_failed_live',
+    'connected_events_failed_sandbox', 'disconnected', 'disconnect_failed'];
 foreach ($GLOBALS['paymenthoodTestLog'] as $entry) {
     if ($entry['action'] === 'connect_refused') {
         $reasons[] = $entry['response']['reason'];
@@ -825,6 +921,25 @@ expectTrue('an action\'s answer is then shown in place, and the address bar is c
     strpos($inPlace, 'history.replaceState(null, "", ' . $cleanAddress . ')') !== false
     && strpos($inPlace, 'The security token of the form was missing') !== false);
 expectSame('and the refused disconnect removed nothing', $projectA, Capsule::setting('projectId'));
+
+// The connect names WHMCS's default currency, in which the console adds the Test provider to the sandbox app; a code that is
+// no three letters, or no default currency, sends none.
+$hadCurrencies = Capsule::$tables['tblcurrencies'] ?? null;
+foreach (['EUR' => 'EUR', 'gbp' => 'GBP', 'EURO' => null, null => null] as $default => $sent) {
+    Capsule::$tables['tblcurrencies'] = $default === '' ? [] : [
+        1 => (object) ['id' => 1, 'code' => 'USD', 'default' => 0],
+        2 => (object) ['id' => 2, 'code' => (string) $default, 'default' => 1],
+    ];
+    parse_str((string) parse_url(PaymentHoodConnection::buildConsoleConnectUrl('https://shop.example.com/whmcs/admin/x', 'challenge',
+        PaymentHoodConnection::defaultCurrency()), PHP_URL_QUERY), $consoleQuery);
+    expectSame(sprintf('a WHMCS whose default currency is "%s" sends %s', (string) $default, $sent ?? 'none'), $sent,
+        $consoleQuery['currency'] ?? null);
+}
+if ($hadCurrencies === null) {
+    unset(Capsule::$tables['tblcurrencies']);
+} else {
+    Capsule::$tables['tblcurrencies'] = $hadCurrencies;
+}
 
 // The session these checks ran in is not left behind in the temporary folder.
 if (session_status() === PHP_SESSION_ACTIVE) {

@@ -12,42 +12,64 @@ if (!defined('paymenthood_GATEWAY')) {
     define('paymenthood_GATEWAY', 'paymenthood');
 }
 
-if (!function_exists('paymenthoodHasExistingInvoicePayment')) {
-    function paymenthoodHasExistingInvoicePayment(int $invoiceId): bool
+if (!function_exists('paymenthoodInvoicePaymentState')) {
+    /**
+     * The invoice's PaymentHood payment, as it bears on the client's other ways to pay (another gateway, credit): 'none'
+     * (no payment yet), 'open' (it may still be paid or settle) or 'ended'. An invoice whose payment ended is paid another
+     * way, so only an open one blocks them. Asked of PaymentHood once per request, as both hooks of the invoice page ask.
+     *
+     * A payment is open while it is created, pending or authorized, or captured and not recorded in WHMCS yet, and while
+     * it could not be read (it may be on its way); it ended when it failed, was canceled, expired or was refunded, or its
+     * capture is recorded on the invoice, as PaymentHoodInvoice::apply() takes it (isPaymentRecorded()).
+     */
+    function paymenthoodInvoicePaymentState(int $invoiceId): string
     {
+        static $states = [];
         if ($invoiceId <= 0) {
-            return false;
+            return 'none';
+        }
+        if (isset($states[$invoiceId])) {
+            return $states[$invoiceId];
         }
 
         try {
             $credentials = PaymentHoodHandler::getGatewayCredentials();
             $phAppId = $credentials['appId'] ?? '';
             $phToken = $credentials['token'] ?? '';
+        } catch (\Throwable $e) {
+            return 'none';
+        }
 
-            if (!$phAppId || !$phToken) {
-                return false;
+        // A store not connected, or connected before 1.5.0 (a version 1 token, which PaymentHood no longer takes), has no
+        // payment it could read: nothing then keeps the client from the other ways to pay.
+        if (!$phAppId || !PaymentHoodV2::isKey($phToken)) {
+            return $states[$invoiceId] = 'none';
+        }
+
+        try {
+            $found = PaymentHoodV2::findPayment((string) $phAppId, (string) $phToken, (string) $invoiceId);
+            if (!$found['known']) {
+                return $states[$invoiceId] = 'open';
+            }
+            if ($found['payment'] === null) {
+                return $states[$invoiceId] = 'none';
             }
 
-            $checkUrl = PaymentHoodHandler::paymenthood_getPaymentBaseUrl()
-                . "/apps/{$phAppId}/payments/referenceId:{$invoiceId}";
-
-            $ch = curl_init($checkUrl);
-            curl_setopt_array($ch, [
-                CURLOPT_RETURNTRANSFER => true,
-                CURLOPT_HTTPHEADER     => [
-                    "Authorization: Bearer $phToken",
-                    'Accept: application/json',
-                ],
-            ]);
-
-            curl_exec($ch);
-            $code = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
-            curl_close($ch);
-
-            return $code !== 404 && $code !== 0;
+            $payment = PaymentHoodV2::view($found['payment']);
+            $ended = in_array($payment['status'], ['failed', 'canceled', 'expired'], true) || $payment['state'] === 'Refunded'
+                || ($payment['status'] === 'captured' && PaymentHoodInvoice::isPaymentRecorded($invoiceId, $payment));
+            return $states[$invoiceId] = $ended ? 'ended' : 'open';
         } catch (\Throwable $e) {
-            return false;
+            return $states[$invoiceId] = 'open';
         }
+    }
+}
+
+if (!function_exists('paymenthoodHasExistingInvoicePayment')) {
+    /** Whether the invoice's PaymentHood payment may still be paid or settle: credit and the other methods stay blocked. */
+    function paymenthoodHasExistingInvoicePayment(int $invoiceId): bool
+    {
+        return paymenthoodInvoicePaymentState($invoiceId) === 'open';
     }
 }
 
@@ -257,8 +279,11 @@ add_hook('ClientAreaHeadOutput', 1, function ($vars) {
 
                     // When the invoice belongs to PaymentHood, hide the gateway
                     // dropdown entirely with server-rendered CSS so the customer
-                    // never sees Stripe / PayPal / etc. No JS or API call needed.
-                    if ($invoice && strtolower((string) $invoice->paymentmethod) === $gateway) {
+                    // never sees Stripe / PayPal / etc. An unpaid invoice whose
+                    // PaymentHood payment ended is paid another way: its other
+                    // ways to pay stay open.
+                    if ($invoice && strtolower((string) $invoice->paymentmethod) === $gateway
+                        && !($invoice->status === 'Unpaid' && paymenthoodInvoicePaymentState($invoiceId) === 'ended')) {
                         $output .= PaymentHoodHandler::renderTemplate('invoice-hide-elements', [
                             'blockCreditMsg' => $blockCreditMsg,
                             'blockMethodMsg' => $blockMethodMsg,

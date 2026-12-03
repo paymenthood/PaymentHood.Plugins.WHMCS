@@ -1,9 +1,11 @@
 <?php
 // Stand-ins for the parts of WHMCS that the plain-PHP checks in tests/ touch: the database (WHMCS\Database\Capsule, a
-// few tables kept in memory), the admin CSRF token (generate_token, check_token), the module log (logModuleCall), the
-// activity log (logActivity) and the admins' email (sendAdminNotification). No WHMCS, no database server and no network.
+// few tables kept in memory, and MySQL's named locks), the admin CSRF token (generate_token, check_token), the module log
+// (logModuleCall), the gateway log (logTransaction), the activity log (logActivity), the admins' email
+// (sendAdminNotification), WHMCS's API (localAPI, answered by paymenthoodFakeApi() where a check asks) and its
+// addInvoicePayment(). No WHMCS, no database server and no network.
 //
-// They do what the real ones do only as far as the connect code and the handler use them.
+// They do what the real ones do only as far as the plugin uses them.
 
 namespace WHMCS\Database {
 
@@ -55,7 +57,10 @@ namespace WHMCS\Database {
             $this->table = $table;
         }
 
-        /** Equality, and the two operators the handler uses: "like" (with %, as MySQL's, without regard to case) and ">=". */
+        /**
+         * Equality, and the operators the plugin uses: "like" (with %, as MySQL's, without regard to case), ">=" (as
+         * text, for dates) and ">" (as numbers, for amounts).
+         */
         public function where($column, $operator = null, $value = null)
         {
             if (func_num_args() === 2) {
@@ -64,7 +69,7 @@ namespace WHMCS\Database {
             }
 
             $operator = strtolower((string) $operator);
-            if (!in_array($operator, ['=', 'like', '>='], true)) {
+            if (!in_array($operator, ['=', 'like', '>=', '>'], true)) {
                 throw new \LogicException("The stand-in database has no operator '$operator'.");
             }
 
@@ -77,11 +82,35 @@ namespace WHMCS\Database {
                 if ($operator === '>=') {
                     return strcmp((string) $stored, (string) $value) >= 0;
                 }
+                if ($operator === '>') {
+                    return (float) $stored > (float) $value;
+                }
 
                 return Capsule::same($stored, $value);
             };
 
             return $this;
+        }
+
+        /** The columns a query reads: the stand-in's rows have them all. */
+        public function select(...$columns)
+        {
+            return $this;
+        }
+
+        /** A column's values, keyed by another column where one is named (a plain array, where Laravel's is a collection). */
+        public function pluck($column, $key = null): array
+        {
+            $values = [];
+            foreach ($this->matching() as $row) {
+                if ($key === null) {
+                    $values[] = $row->$column ?? null;
+                } else {
+                    $values[$row->$key] = $row->$column ?? null;
+                }
+            }
+
+            return $values;
         }
 
         public function whereIn($column, array $values)
@@ -138,10 +167,11 @@ namespace WHMCS\Database {
             return $rows === [] ? null : $rows[0];
         }
 
+        /** A column of the first row; null where the row has none, as a column a check did not fill is NULL. */
         public function value($column)
         {
             $row = $this->first();
-            return $row === null ? null : $row->$column;
+            return $row === null ? null : ($row->$column ?? null);
         }
 
         public function exists(): bool
@@ -151,6 +181,7 @@ namespace WHMCS\Database {
 
         public function insert(array $values): bool
         {
+            Capsule::failWriteIfAsked($this->table);
             Capsule::failIfAsked($this->table, $values['setting'] ?? null, $values['value'] ?? null);
 
             $row = (object) array_merge(['id' => Capsule::$nextId++], $values);
@@ -161,6 +192,7 @@ namespace WHMCS\Database {
 
         public function update(array $values): int
         {
+            Capsule::failWriteIfAsked($this->table);
             $rows = $this->matching();
             foreach ($rows as $row) {
                 Capsule::failIfAsked($this->table, $row->setting ?? null, $values['value'] ?? null);
@@ -235,9 +267,51 @@ namespace WHMCS\Database {
          */
         public static $failOnSetting = null;
 
+        /** @var int|null What MySQL's GET_LOCK answers: 1 taken, 0 timed out, null an error. */
+        public static $lockResult = 1;
+
+        /** @var string[] Every GET_LOCK and RELEASE_LOCK asked for, as "GET name" and "RELEASE name". */
+        public static $lockCalls = [];
+
+        /** @var string[] Tables whose every query fails, as with a database that went away. */
+        public static $failingTables = [];
+
+        /** @var string[] Tables that are read but whose writes fail, as with a full disk. */
+        public static $failingWrites = [];
+
+        public static function failWriteIfAsked(string $table): void
+        {
+            if (in_array($table, self::$failingWrites, true)) {
+                throw new \RuntimeException("SQLSTATE[HY000]: General error: 1021 Disk full (the check failed writes of $table)");
+            }
+        }
+
+        /**
+         * A table, by its name alone: the stand-in has no "table as alias" and no join, so a query written with one fails
+         * here as a column WHMCS does not have fails there.
+         */
         public static function table(string $name): FakeQuery
         {
+            if (in_array($name, self::$failingTables, true)) {
+                throw new \RuntimeException("SQLSTATE[HY000] [2002] Connection refused (the check failed table $name)");
+            }
+
             return new FakeQuery($name);
+        }
+
+        /** MySQL's named locks, as the invoice lock takes them. */
+        public static function selectOne(string $sql, array $bindings = [])
+        {
+            if (stripos($sql, 'GET_LOCK') !== false) {
+                self::$lockCalls[] = 'GET ' . $bindings[0];
+                return (object) ['acquired' => self::$lockResult];
+            }
+            if (stripos($sql, 'RELEASE_LOCK') !== false) {
+                self::$lockCalls[] = 'RELEASE ' . $bindings[0];
+                return (object) ['released' => 1];
+            }
+
+            throw new \LogicException('The stand-in database does not know this SQL: ' . $sql);
         }
 
         public static function connection(): FakeConnection
@@ -282,6 +356,18 @@ namespace WHMCS\Database {
                     . $setting . ', ' . $value . '))'
                 );
             }
+        }
+    }
+}
+
+namespace WHMCS\Config {
+
+    /** WHMCS's settings (tblconfiguration), as the hooks read the system URL. */
+    class Setting
+    {
+        public static function getValue($setting)
+        {
+            return \WHMCS\Database\Capsule::table('tblconfiguration')->where('setting', $setting)->value('value');
         }
     }
 }
@@ -334,9 +420,145 @@ namespace {
     {
     }
 
+    /**
+     * @var callable|null What answers WHMCS's API (localAPI) in a check: paymenthoodFakeApi() for invoices, orders and
+     *                    transactions kept in the stand-in tables. None answers every command with an error.
+     */
+    $GLOBALS['paymenthoodTestLocalApi'] = null;
+
+    /**
+     * @var array<string, bool|int> Commands the stand-in API answers with an error, by name: true every call, a number
+     *                              only that call of the command (1 the first), counted in paymenthoodTestApiCounts.
+     */
+    $GLOBALS['paymenthoodTestApiFailures'] = [];
+
+    /** @var array<string, int> How often each command was given, for a failure of one call. */
+    $GLOBALS['paymenthoodTestApiCounts'] = [];
+
+    /** @var array[] Every command the stand-in API was given. */
+    $GLOBALS['paymenthoodTestApiCalls'] = [];
+
     function localAPI($command, $values = [], $adminUser = null)
     {
-        return ['result' => 'error', 'message' => 'not available in the plain-PHP checks'];
+        if ($GLOBALS['paymenthoodTestLocalApi'] === null) {
+            return ['result' => 'error', 'message' => 'not available in the plain-PHP checks'];
+        }
+
+        return call_user_func($GLOBALS['paymenthoodTestLocalApi'], $command, $values);
+    }
+
+    /**
+     * WHMCS's API over the stand-in tables, as far as the plugin uses it: an invoice (tblinvoices: status, paymentmethod,
+     * total, notes, userid; its balance is its total less the payments in tblaccounts; no currency, as WHMCS's GetInvoice names none:
+     * an invoice's is its client's, tblclients.currency in tblcurrencies), its order (tblorders) and the ledger
+     * (tblaccounts).
+     */
+    function paymenthoodFakeApi($command, $values)
+    {
+        $GLOBALS['paymenthoodTestApiCalls'][] = [$command, $values];
+        $count = $GLOBALS['paymenthoodTestApiCounts'][$command] = ($GLOBALS['paymenthoodTestApiCounts'][$command] ?? 0) + 1;
+        $failure = $GLOBALS['paymenthoodTestApiFailures'][$command] ?? false;
+        if ($failure === true || $failure === $count) {
+            return ['result' => 'error', 'message' => "$command refused by the check"];
+        }
+
+        $tables = &\WHMCS\Database\Capsule::$tables;
+        $invoice = isset($values['invoiceid']) ? ($tables['tblinvoices'][(int) $values['invoiceid']] ?? null) : null;
+        switch ($command) {
+            case 'GetInvoice':
+                if ($invoice === null) {
+                    return ['result' => 'error', 'message' => 'Invoice ID Not Found'];
+                }
+                $paid = 0.0;
+                foreach ($tables['tblaccounts'] ?? [] as $row) {
+                    if ((int) $row->invoiceid === (int) $invoice->id) {
+                        $paid += (float) ($row->amountin ?? 0);
+                    }
+                }
+                return ['result' => 'success', 'invoiceid' => $invoice->id, 'userid' => $invoice->userid ?? 0,
+                    'status' => $invoice->status, 'paymentmethod' => $invoice->paymentmethod ?? '',
+                    'total' => $invoice->total ?? '0.00', 'notes' => $invoice->notes ?? '',
+                    'balance' => number_format((float) ($invoice->total ?? 0) - $paid, 2, '.', '')];
+            case 'UpdateInvoice':
+                if ($invoice === null) {
+                    return ['result' => 'error', 'message' => 'Invoice ID Not Found'];
+                }
+                foreach (['status', 'notes'] as $field) {
+                    if (array_key_exists($field, $values)) {
+                        $invoice->$field = $values[$field];
+                    }
+                }
+                return ['result' => 'success', 'invoiceid' => $invoice->id];
+            case 'AcceptOrder':
+            case 'CancelOrder':
+                $order = $tables['tblorders'][(int) $values['orderid']] ?? null;
+                if ($order === null) {
+                    return ['result' => 'error', 'message' => 'Order ID Not Found'];
+                }
+                $order->status = $command === 'AcceptOrder' ? 'Active' : 'Cancelled';
+                return ['result' => 'success'];
+            case 'AddTransaction':
+                $id = \WHMCS\Database\Capsule::$nextId++;
+                $tables['tblaccounts'][$id] = (object) ['id' => $id, 'gateway' => $values['paymentmethod'],
+                    'userid' => $values['userid'] ?? 0, 'invoiceid' => $values['invoiceid'] ?? 0, 'transid' => $values['transid'] ?? '',
+                    'description' => $values['description'] ?? '', 'amountin' => $values['amountin'] ?? '0.00',
+                    'fees' => $values['fees'] ?? '0.00', 'amountout' => $values['amountout'] ?? '0.00'];
+                return ['result' => 'success', 'transactionid' => $id];
+            case 'UpdateTransaction':
+                $row = $tables['tblaccounts'][(int) ($values['transactionid'] ?? 0)] ?? null;
+                if ($row === null) {
+                    return ['result' => 'error', 'message' => 'Transaction ID Not Found'];
+                }
+                foreach ($values as $field => $value) {
+                    if ($field !== 'transactionid') {
+                        $row->$field = $value;
+                    }
+                }
+                return ['result' => 'success', 'transactionid' => $row->id];
+            case 'SendEmail':
+                return ['result' => 'success'];
+        }
+
+        return ['result' => 'error', 'message' => "The stand-in API has no $command"];
+    }
+
+    /** @var bool Whether addInvoicePayment() fails, as WHMCS's may (a database error). */
+    $GLOBALS['paymenthoodTestAddInvoicePaymentFails'] = false;
+
+    /** WHMCS's addInvoicePayment(): the payment in the ledger, and the invoice Paid once it is paid in full. */
+    function addInvoicePayment($invoiceId, $transid, $amount, $fees, $gateway, $noEmail = false, $date = null)
+    {
+        if ($GLOBALS['paymenthoodTestAddInvoicePaymentFails']) {
+            throw new \RuntimeException('addInvoicePayment failed in the check');
+        }
+
+        $tables = &\WHMCS\Database\Capsule::$tables;
+        $id = \WHMCS\Database\Capsule::$nextId++;
+        $invoice = $tables['tblinvoices'][(int) $invoiceId];
+        $tables['tblaccounts'][$id] = (object) ['id' => $id, 'gateway' => $gateway, 'userid' => $invoice->userid ?? 0,
+            'invoiceid' => (int) $invoiceId, 'transid' => $transid, 'description' => 'Invoice Payment',
+            'amountin' => number_format((float) $amount, 2, '.', ''), 'fees' => number_format((float) $fees, 2, '.', ''),
+            'amountout' => '0.00'];
+
+        $paid = 0.0;
+        foreach ($tables['tblaccounts'] as $row) {
+            if ((int) $row->invoiceid === (int) $invoiceId) {
+                $paid += (float) $row->amountin;
+            }
+        }
+        if ($paid + 0.005 >= (float) ($invoice->total ?? 0)) {
+            $invoice->status = 'Paid';
+        }
+
+        return true;
+    }
+
+    /** @var array[] Every entry of WHMCS's gateway log (logTransaction()). */
+    $GLOBALS['paymenthoodTestTransactionLog'] = [];
+
+    function logTransaction($gateway, $data, $result)
+    {
+        $GLOBALS['paymenthoodTestTransactionLog'][] = ['gateway' => $gateway, 'result' => $result];
     }
 
     /** WHMCS's activity log: a row in tblactivitylog, dated now. */

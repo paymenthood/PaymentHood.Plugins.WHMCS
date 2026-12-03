@@ -29,6 +29,12 @@ $projectId = (string) ($connection['projectId'] ?? '');
 				Connected to a PaymentHood project
 			<?php endif; ?>
 		</div>
+		<?php if (!empty($connection['earlierVersion'])): ?>
+			<div data-testid="paymenthood-connect-again" style="margin-top:8px;color:#842029;font-weight:bold;">
+				Connect again: this connection was made by a version of this module before 1.5.0, whose keys PaymentHood no
+				longer takes, so PaymentHood takes no payments until it is connected again (the same project keeps its payments).
+			</div>
+		<?php endif; ?>
 		<table style="margin-top:8px;">
 			<tr>
 				<td style="<?= $cellStyle ?>">Project ID</td>

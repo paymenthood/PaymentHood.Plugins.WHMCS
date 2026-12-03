@@ -33,10 +33,28 @@ function refusal(array $defined): string
     }
 }
 
-expectSame('a store calls the payment API in production', 'https://merchant-api.paymenthood.com/api/v1',
+expectSame('a store calls the merchant API in production', 'https://merchant-api.paymenthood.com',
     PaymentHoodHandler::paymenthood_getPaymentBaseUrl());
+expectSame("and v2's paths at its origin", 'https://merchant-api.paymenthood.com', PaymentHoodV2::baseUrl());
 expectSame('and the console API', 'https://console-api.paymenthood.com/api', PaymentHoodHandler::paymenthood_getPaymentAppBaseUrl());
 expectSame('and links to the console', 'https://console.paymenthood.com', PaymentHoodHandler::paymenthood_ConsoleUrl());
+
+expectSame("the console's page of an app's gateways (the currency notice's and the settings' links)",
+    'https://console.paymenthood.com/apps/app-a/gateways', PaymentHoodHandler::consoleGatewaysUrl('app-a'));
+expectSame("the console's page of a payment (the order's View in PaymentHood, the report's Details), by its v2 id",
+    'https://console.paymenthood.com/apps/app-a/payments/06ABQ3Z1M8K2XRWD', PaymentHoodHandler::consolePaymentUrl('app-a', '06ABQ3Z1M8K2XRWD'));
+expectSame('or by the number v1 gave it', 'https://console.paymenthood.com/apps/app-a/payments/3111',
+    PaymentHoodHandler::consolePaymentUrl('app-a', '3111'));
+expectSame("and the app's project billing, where an inactive app's project is paid again",
+    'https://console.paymenthood.com/apps/app-a/billing', PaymentHoodHandler::getManageProjectsUrl('app-a'));
+expectSame('an id goes into the address encoded', 'https://console.paymenthood.com/apps/a%2Fb/payments/x%3Fy',
+    PaymentHoodHandler::consolePaymentUrl('a/b', 'x?y'));
+
+expectSame("an address written for an earlier version, ending in /api/v1, is taken at its origin, a port and a path kept",
+    'https://payments.example.test:8443/ph',
+    PaymentHoodV2::baseUrlOf('https://payments.example.test:8443/ph/api/v1'));
+expectSame('and drops a closing slash, whatever the case of /api/v1', 'https://payments.example.test',
+    PaymentHoodV2::baseUrlOf('https://payments.example.test/API/V1/'));
 
 $other = [
     'PAYMENTHOOD_API_URL' => 'https://payments.example.test/api/v1/',
@@ -76,8 +94,10 @@ foreach ($other as $name => $url) {
 }
 expectSame('configuration.php moves the payment API', 'https://payments.example.test/api/v1',
     PaymentHoodHandler::paymenthood_getPaymentBaseUrl());
+expectSame("and v2's base with it", 'https://payments.example.test', PaymentHoodV2::baseUrl());
 expectSame('the console API', 'https://console-api.example.test/api', PaymentHoodHandler::paymenthood_getPaymentAppBaseUrl());
 expectSame('and the console links', 'https://console.example.test', PaymentHoodHandler::paymenthood_ConsoleUrl());
+expectSame("the app's pages with them", 'https://console.example.test/apps/app-a/gateways', PaymentHoodHandler::consoleGatewaysUrl('app-a'));
 
 echo $failures === 0 ? "\nAll checks passed.\n" : "\n$failures check(s) failed.\n";
 exit($failures === 0 ? 0 : 1);

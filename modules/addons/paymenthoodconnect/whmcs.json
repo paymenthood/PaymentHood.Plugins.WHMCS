@@ -1,0 +1,28 @@
+{
+  "schema": "1.0",
+  "type": "whmcs-addons",
+  "name": "paymenthoodconnect",
+  "version": "1.5.1",
+  "license": "proprietary",
+  "category": "payments",
+  "description": {
+    "name": "PaymentHood Connection",
+    "tagline": "Connect WHMCS to your PaymentHood project.",
+    "long": "Connects the PaymentHood payment gateway to a PaymentHood project. A WHMCS administrator opens Addons, PaymentHood Connection, signs in to PaymentHood and chooses the project; the store then gets its sandbox and live keys and its payment events, with no key copied by hand. Install it together with the PaymentHood gateway module."
+  },
+  "logo": {
+    "filename": "paymenthood-logo.png"
+  },
+  "support": {
+    "homepage": "https://www.paymenthood.com/",
+    "learn_more": "https://www.paymenthood.com/integrations/whmcs/",
+    "support_url": "https://www.paymenthood.com/contact-us/",
+    "docs_url": "https://www.paymenthood.com/integrations/whmcs/installation/"
+  },
+  "authors": [
+    {
+      "name": "OmegaHood LLC",
+      "homepage": "https://www.paymenthood.com/about/"
+    }
+  ]
+}

@@ -27,7 +27,7 @@ function paymenthoodconnect_config()
         'name' => 'PaymentHood Connection',
         'description' => 'Connects this WHMCS to a PaymentHood project, shows which project is connected, and disconnects it. '
             . 'Used together with the PaymentHood payment gateway.',
-        'version' => '1.4.1',
+        'version' => '1.5.1',
         'author' => 'OmegaHood LLC',
         'fields' => [],
     ];
@@ -137,7 +137,8 @@ function paymenthoodconnect_start(int $adminId): array
     return [
         'redirect' => PaymentHoodConnection::buildConsoleConnectUrl(
             $returnUrl,
-            PaymentHoodConnection::codeChallenge($pending['codeVerifier'])
+            PaymentHoodConnection::codeChallenge($pending['codeVerifier']),
+            PaymentHoodConnection::defaultCurrency()
         ),
     ];
 }
@@ -215,37 +216,40 @@ function paymenthoodconnect_callback(int $adminId, ?callable $send = null): arra
         ]);
     }
 
-    // What an activation has always done once the credentials are stored.
+    // What a connect does once the keys are stored: each shop is subscribed to its payment events.
     PaymentHoodHandler::clearAppInactiveState();
     PaymentHoodConnection::createInvoiceCustomFields();
-    $liveRegistered = PaymentHoodConnection::registerWebhook(
-        $connection['live']['appId'],
-        $connection['live']['token'],
-        $stored['webhookToken'],
-        $send
-    );
-    $sandboxRegistered = PaymentHoodConnection::registerWebhook(
-        $connection['sandbox']['appId'],
-        $connection['sandbox']['token'],
-        $stored['webhookToken'],
-        $send
-    );
+    $registered = [];
+    foreach (['live', 'sandbox'] as $kind) {
+        $app = $connection[$kind];
+        $registered[$kind] = PaymentHoodConnection::subscribeEvents($app['appId'], $app['shopId'], $app['token'],
+            $stored['webhookToken'], $send);
+    }
+    $liveRegistered = $registered['live'];
+    $sandboxRegistered = $registered['sandbox'];
 
     PaymentHoodHandler::safeLogModuleCall('connect_completed', [
         'adminId' => $adminId,
         'projectId' => $connection['projectId'],
         'liveAppId' => $connection['live']['appId'],
+        'liveShopId' => $connection['live']['shopId'],
         'sandboxAppId' => $connection['sandbox']['appId'],
+        'sandboxShopId' => $connection['sandbox']['shopId'],
     ], [
         'firstConnect' => $stored['firstConnect'],
         'webhookTokenIsNew' => $stored['webhookTokenIsNew'],
         'liveWebhookSigningSecretStored' => $connection['live']['signingSecret'] !== '',
         'sandboxWebhookSigningSecretStored' => $connection['sandbox']['signingSecret'] !== '',
-        'liveWebhookRegistered' => $liveRegistered,
-        'sandboxWebhookRegistered' => $sandboxRegistered,
+        'liveEventsSubscribed' => $liveRegistered,
+        'sandboxEventsSubscribed' => $sandboxRegistered,
     ]);
 
-    return ['notice' => $liveRegistered && $sandboxRegistered ? 'connected' : 'connected_webhook_failed'];
+    if ($liveRegistered && $sandboxRegistered) {
+        return ['notice' => 'connected'];
+    }
+
+    // A shop that was not subscribed gets no events at all: a failed step, named by its app.
+    return ['notice' => 'connected_events_failed' . ($liveRegistered ? '_sandbox' : ($sandboxRegistered ? '_live' : ''))];
 }
 
 /**
@@ -329,6 +333,16 @@ function paymenthoodconnect_redirect(string $url): void
     exit;
 }
 
+/** The notice of a connect whose subscription to the payment events failed for one app, or both. */
+function paymenthoodconnect_eventsFailedNotice(string $apps): string
+{
+    return 'One step of the connect failed. This WHMCS is connected to the project shown below, but PaymentHood could not be '
+        . 'told to send it the payment events of ' . $apps . ': until it is, an invoice is marked paid only when its customer '
+        . 'comes back from the payment page, a renewal the cron charges is recorded only at the cron\'s next run, and refunds '
+        . 'and failed payments are not seen. Press "Connect to another project" and choose the same project to try again; Utilities > Logs > '
+        . 'Module Log (gateway_event_subscription_completed) has PaymentHood\'s answer.';
+}
+
 /**
  * What the page says after an action, by the action's result: the alert's kind and its text.
  *
@@ -338,7 +352,9 @@ function paymenthoodconnect_notices(): array
 {
     return [
         'connected' => ['success', 'This WHMCS is now connected to the project shown below.'],
-        'connected_webhook_failed' => ['warning', 'This WHMCS is now connected to the project shown below, but PaymentHood could not be told which token to send with its webhooks for at least one of the two apps, so payment notifications may be refused. Press "Connect to another project" and choose the same project to try again.'],
+        'connected_events_failed' => ['danger', paymenthoodconnect_eventsFailedNotice('the live app and the sandbox app')],
+        'connected_events_failed_live' => ['danger', paymenthoodconnect_eventsFailedNotice('the live app')],
+        'connected_events_failed_sandbox' => ['danger', paymenthoodconnect_eventsFailedNotice('the sandbox app')],
         'disconnected' => ['success', 'Disconnected. PaymentHood takes no payments until this WHMCS is connected again.'],
         'cancelled' => ['info', 'The connect was cancelled on PaymentHood. Nothing was changed.'],
         'invalid_token' => ['danger', 'The security token of the form was missing or out of date. Nothing was changed; please try again.'],
@@ -378,7 +394,7 @@ function paymenthoodconnect_render(string $noticeCode): void
     // The notice comes in the address, so a link somebody made up can name one too. One that the stored connection
     // contradicts is not shown.
     $notices = paymenthoodconnect_notices();
-    $contradicted = (in_array($noticeCode, ['connected', 'connected_webhook_failed'], true) && !$connected)
+    $contradicted = (strncmp($noticeCode, 'connected', 9) === 0 && !$connected)
         || ($noticeCode === 'disconnected' && $connected);
     if (isset($notices[$noticeCode]) && !$contradicted) {
         $html .= '<div class="alert alert-' . $notices[$noticeCode][0] . '" data-testid="paymenthood-notice">'
@@ -422,11 +438,11 @@ function paymenthoodconnect_render(string $noticeCode): void
 
     $links = [];
     if ($connected && $connection['liveAppId'] !== '') {
-        $links[] = '<a href="' . $escape(PaymentHoodHandler::paymenthood_ConsoleUrl() . '/' . urlencode($connection['liveAppId']) . '/gateways')
+        $links[] = '<a href="' . $escape(PaymentHoodHandler::consoleGatewaysUrl($connection['liveAppId']))
             . '" target="_blank" rel="noopener">Manage Live Gateways in PaymentHood Console</a>';
     }
     if ($connected && $connection['sandboxAppId'] !== '') {
-        $links[] = '<a href="' . $escape(PaymentHoodHandler::paymenthood_ConsoleUrl() . '/' . urlencode($connection['sandboxAppId']) . '/gateways')
+        $links[] = '<a href="' . $escape(PaymentHoodHandler::consoleGatewaysUrl($connection['sandboxAppId']))
             . '" target="_blank" rel="noopener">Manage Sandbox Gateways in PaymentHood Console</a>';
     }
     $links[] = '<a href="configgateways.php">PaymentHood gateway settings</a>';

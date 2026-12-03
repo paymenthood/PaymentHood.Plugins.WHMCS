@@ -14,6 +14,9 @@ if (!defined("WHMCS")) {
  * The code is traded for a key of each of the project's two apps in a server-to-server call that also shows the
  * verifier, so a code that was not made for this shop's own connect gets nothing.
  *
+ * A connect asks for keys of the merchant API v2 ("ph_..."), each of a shop of its app, and subscribes each shop to its
+ * payment events.
+ *
  * Only the admin addon module (paymenthoodconnect.php, beside this file) loads this class. The gateway module, the
  * gateway callback, get-payment-profiles.php and the hooks never do, so no page a visitor can open is able to start a
  * connect, complete one or change the stored connection.
@@ -35,12 +38,17 @@ class PaymentHoodConnection
         'projectName',
         'LiveAppId',
         'LiveAppToken',
+        'LiveShopId',
         'LiveWebhookSigningSecret',
         'SandboxAppId',
         'SandboxAppToken',
+        'SandboxShopId',
         'SandboxWebhookSigningSecret',
         'webhookToken',
     ];
+
+    /** The merchant API version a connect asks keys for. */
+    const API_VERSION = 2;
 
     // ── The values of a connect (pure, no I/O) ──────────────────────────
 
@@ -169,11 +177,30 @@ class PaymentHoodConnection
             . '&paymenthood_action=callback&paymenthood_state=' . $state;
     }
 
-    /** The address on PaymentHood's console where the admin chooses the project. */
-    public static function buildConsoleConnectUrl(string $returnUrl, string $codeChallenge): string
+    /**
+     * The address on PaymentHood's console where the admin chooses the project, and the shop, for keys of API v2; with the
+     * store's currency, in which the connect adds the Test provider to the sandbox app where no gateway takes it, so a test
+     * order works at once in any currency. A code that is no three letters is not sent.
+     */
+    public static function buildConsoleConnectUrl(string $returnUrl, string $codeChallenge, string $currency = ''): string
     {
+        $currency = strtoupper(trim($currency));
+
         return PaymentHoodHandler::paymenthood_ConsoleUrl() . '/connect?returnUrl=' . rawurlencode($returnUrl)
-            . '&codeChallenge=' . rawurlencode($codeChallenge);
+            . '&codeChallenge=' . rawurlencode($codeChallenge) . '&apiVersion=' . self::API_VERSION
+            . (preg_match('/\A[A-Z]{3}\z/', $currency) === 1 ? '&currency=' . $currency : '');
+    }
+
+    /** WHMCS's default currency (tblcurrencies.default), its code as stored; '' where there is none or it can't be read. */
+    public static function defaultCurrency(): string
+    {
+        try {
+            $code = Capsule::table('tblcurrencies')->where('default', 1)->value('code');
+        } catch (\Throwable $e) {
+            return '';
+        }
+
+        return is_string($code) ? trim($code) : '';
     }
 
     /** @param mixed $value */
@@ -188,8 +215,11 @@ class PaymentHoodConnection
      * each with an app id and a key. Nothing is taken from an answer that is not complete, so the apps of two projects
      * can never end up stored side by side.
      *
+     * Each key is a merchant API version 2 key ("ph_..."), with the shop it is of, whose events it subscribes, and the
+     * secret that shop signs them with.
+     *
      * @param mixed $answer The decoded JSON of the answer.
-     * @return array{projectId: string, projectName: string, live: array{appId: string, token: string, signingSecret: string}, sandbox: array{appId: string, token: string, signingSecret: string}}|null
+     * @return array{projectId: string, projectName: string, live: array{appId: string, token: string, shopId: string, signingSecret: string}, sandbox: array{appId: string, token: string, shopId: string, signingSecret: string}}|null
      */
     public static function parseConnection($answer, string $projectId): ?array
     {
@@ -226,13 +256,24 @@ class PaymentHoodConnection
                 return null;
             }
 
-            // An app that sends no signing secret has signing off: '' is stored, and its webhooks are then checked
-            // by the bearer token alone.
+            // A key is its shop's: its shop's events are subscribed by the shop's id, and are signed with its secret,
+            // without which no event is taken.
+            $shopId = self::readField($app, 'shopId');
+            $shopId = self::isProjectId($shopId) ? strtolower($shopId) : '';
             $signingSecret = self::readField($app, 'webhookSigningSecret');
+            $signingSecret = is_string($signingSecret) ? trim($signingSecret) : '';
+            // A live key for the live app, a sandbox key for the sandbox app, each with more than its prefix.
+            $prefix = $isSandbox ? 'ph_sandbox_' : 'ph_live_';
+            if (strncmp($token, $prefix, strlen($prefix)) !== 0 || strlen($token) <= strlen($prefix) || $shopId === ''
+                || $signingSecret === '') {
+                return null;
+            }
+
             $found[$kind] = [
                 'appId' => $appId,
                 'token' => $token,
-                'signingSecret' => is_string($signingSecret) ? trim($signingSecret) : '',
+                'shopId' => $shopId,
+                'signingSecret' => $signingSecret,
             ];
         }
 
@@ -406,32 +447,34 @@ class PaymentHoodConnection
             'Authorization: Bearer ' . $authorizationCode,
             'Content-Type: application/json',
             'Accept: application/json',
-        ], (string) json_encode(['codeVerifier' => $codeVerifier]));
+        ], (string) json_encode(['codeVerifier' => $codeVerifier, 'apiVersion' => self::API_VERSION]));
     }
 
     /**
-     * Tells an app which bearer token to send with its webhooks (PATCH /api/apps/{appId} with the app's key), as an
-     * activation always did.
+     * Subscribes an app's shop to its payment events (merchant API v2), with that app's key and its webhooks.manage
+     * scope: the callback's address, and the webhook token as the Bearer token PaymentHood sends with each event
+     * (PUT /api/apps/{appId}/shops/{shopId}/event-subscription).
      *
      * @param callable|null $send Replaces the HTTP call in the plain-PHP checks.
      */
-    public static function registerWebhook(string $appId, string $appToken, string $webhookToken, ?callable $send = null): bool
+    public static function subscribeEvents(string $appId, string $shopId, string $appKey, string $webhookToken, ?callable $send = null): bool
     {
-        PaymentHoodHandler::safeLogModuleCall('gateway_webhook_registration_start', [
-            'appId' => $appId
-        ], []);
-
-        $url = PaymentHoodHandler::paymenthood_getPaymentAppBaseUrl() . '/apps/' . rawurlencode($appId);
+        $url = PaymentHoodHandler::paymenthood_getPaymentAppBaseUrl() . '/apps/' . rawurlencode($appId) . '/shops/'
+            . rawurlencode($shopId) . '/event-subscription';
+        $systemUrl = PaymentHoodHandler::getSystemUrl();
         $payload = [
-            'webhookAuthorizationHeaderScheme' => ['value' => 'Bearer'],
-            'webhookAuthorizationHeaderParameter' => ['value' => $webhookToken],
+            'url' => rtrim((string) $systemUrl, '/') . '/modules/gateways/callback/paymenthood.php',
+            'authorizationHeaderScheme' => 'Bearer',
+            'authorizationHeaderParameter' => $webhookToken,
         ];
 
-        $reply = self::send($send, 'PATCH', $url, [
-            'Authorization: Bearer ' . $appToken,
-            'Content-Type: application/json',
-            'Accept: text/plain',
-        ], (string) json_encode($payload));
+        $reply = $systemUrl === null
+            ? ['httpCode' => 0, 'body' => '', 'error' => 'WHMCS has no System URL to send events to.']
+            : self::send($send, 'PUT', $url, [
+                'Authorization: Bearer ' . $appKey,
+                'Content-Type: application/json',
+                'Accept: application/json',
+            ], (string) json_encode($payload, JSON_UNESCAPED_SLASHES));
 
         $success = $reply['httpCode'] >= 200 && $reply['httpCode'] < 300;
         $result = [
@@ -440,18 +483,21 @@ class PaymentHoodConnection
             'curlError' => $reply['error'],
         ];
 
-        // A successful reply is just the app's settings and is not worth logging. A failed one says why, so keep it.
-        // PaymentHood echoes the webhook token back in the app settings, so it is blanked before the reply is cut.
+        // A failed reply says why. The subscription PaymentHood answers holds the token masked; it is blanked anyway.
         if (!$success && $reply['body'] !== '') {
             $result['responseBody'] = substr(PaymentHoodHandler::redactSecrets($reply['body']), 0, 2000);
         }
 
+        // An app refused as inactive is marked so, as any call's refusal marks it.
+        PaymentHoodV2::noteAppActivity($appId, 'PUT', ['status' => $reply['httpCode'], 'json' => json_decode($reply['body'], true)]);
+
         // The webhook token is a credential, so it is kept out of the log.
-        $payload['webhookAuthorizationHeaderParameter']['value'] = '[redacted]';
-        PaymentHoodHandler::safeLogModuleCall('gateway_webhook_registration_completed', [
+        $payload['authorizationHeaderParameter'] = '[redacted]';
+        PaymentHoodHandler::safeLogModuleCall('gateway_event_subscription_completed', [
             'appId' => $appId,
+            'shopId' => $shopId,
             'url' => $url,
-            'payload' => $payload
+            'payload' => $payload,
         ], $result);
 
         return $success;
@@ -500,8 +546,8 @@ class PaymentHoodConnection
     // ── The stored connection (tblpaymentgateways) ──────────────────────
 
     /**
-     * Stores a connection: the project, both apps with their keys and signing secrets, and the webhook token, in one
-     * database transaction, so that all of it is stored or none of it.
+     * Stores a connection: the project, both apps with their keys, shops and signing secrets, and the webhook token, in
+     * one database transaction, so that all of it is stored or none of it.
      *
      * Two things are decided here, from what was stored before:
      * - the webhook token is kept only for the project that is already connected (see canKeepWebhookToken());
@@ -532,9 +578,11 @@ class PaymentHoodConnection
                 'projectName' => $connection['projectName'],
                 'LiveAppId' => $connection['live']['appId'],
                 'LiveAppToken' => $connection['live']['token'],
+                'LiveShopId' => $connection['live']['shopId'],
                 'LiveWebhookSigningSecret' => $connection['live']['signingSecret'],
                 'SandboxAppId' => $connection['sandbox']['appId'],
                 'SandboxAppToken' => $connection['sandbox']['token'],
+                'SandboxShopId' => $connection['sandbox']['shopId'],
                 'SandboxWebhookSigningSecret' => $connection['sandbox']['signingSecret'],
                 'webhookToken' => $webhookToken,
             ];
@@ -563,9 +611,9 @@ class PaymentHoodConnection
     }
 
     /**
-     * Removes the stored connection: the project's id and name, both app ids, both keys, both signing secrets and the
-     * webhook token, in one database transaction. The gateway then takes no payments until a new connect. The sandbox
-     * setting stays as it is.
+     * Removes the stored connection: the project's id and name, both app ids, both keys, both shop ids, both signing
+     * secrets and the webhook token, in one database transaction. The gateway then takes no payments until a new
+     * connect. The sandbox setting stays as it is.
      *
      * @throws \Throwable When the database refuses; the transaction is undone.
      */

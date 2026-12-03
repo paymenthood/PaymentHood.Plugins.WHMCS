@@ -142,9 +142,7 @@ function paymenthood_renderOrderPaymentLink($vars)
             ]);
         }
 
-        $detailUrl = PaymentHoodHandler::paymenthood_ConsoleUrl()
-            . '/' . rawurlencode($appId)
-            . '/payments/' . rawurlencode($paymentId);
+        $detailUrl = PaymentHoodHandler::consolePaymentUrl($appId, $paymentId);
 
         // The gateway's display name, used to locate the Payment Method cell on
         // the page. Admins can rename the gateway, so read it rather than

@@ -1,7 +1,7 @@
 <?php
-// Plain-PHP checks for where a payment may start and how a used invoice is told apart. PaymentHood takes one payment
-// per invoice, so a payment started where nobody pays (WHMCS's mails, its cron, the admin area, an API or callback
-// request) expires unused and leaves the invoice unpayable. No WHMCS and no network: tests/support/fake-whmcs.php.
+// Plain-PHP checks for where a payment may start. PaymentHood takes one payment per invoice, so a payment started where
+// nobody pays (WHMCS's mails, its cron, the admin area, an API or callback request) expires unused and leaves the
+// invoice unpayable. No WHMCS and no network: tests/support/fake-whmcs.php.
 //   php tests/payment-start-check.php
 // Exits 1 when an expectation failed.
 
@@ -60,27 +60,6 @@ expectSame('outside WHMCS (no ROOTDIR) the page name decides', true,
 $link = paymenthood_link(['invoiceid' => 6756, 'systemurl' => 'https://shop.example/']);
 expectSame('a mail drawn by the cron gets a plain link to the invoice',
     '<a href="https://shop.example/viewinvoice.php?id=6756">Pay with PaymentHood</a>', $link);
-
-$expired = ['paymentState' => 'Failed',
-    'lastError' => 'Created state has reached its timeout and system automatically Cancel the payment.. Canceled.'];
-expectSame('a payment nobody used and PaymentHood cancelled is an unused expiry', true,
-    PaymentHoodHandler::isUnusedPaymentExpiry($expired));
-expectSame('an approved payment that timed out is not', false, PaymentHoodHandler::isUnusedPaymentExpiry(
-    ['paymentState' => 'Failed', 'lastError' => 'Approved state has reached its timeout and system automatically Cancel the payment.']));
-expectSame('a declined payment is not', false,
-    PaymentHoodHandler::isUnusedPaymentExpiry(['paymentState' => 'Failed', 'lastError' => 'PaymentProvider message: {}']));
-expectSame('a captured payment is not', false,
-    PaymentHoodHandler::isUnusedPaymentExpiry(['paymentState' => 'Captured'] + $expired));
-expectSame('a payment with no state is not', false, PaymentHoodHandler::isUnusedPaymentExpiry([]));
-
-$duplicate = '{"TypeName":"DuplicateReferenceIdException","TypeFullName":"Paymenting.Service.Exceptions.DuplicateReferenceIdException",'
-    . '"Message":"ProviderReferenceId already used, paymentId : 3111","Data":{"IsApiError":"true"},"InnerMessage":null}';
-expectSame("PaymentHood's refusal of a second payment for an invoice is recognised", true,
-    PaymentHoodHandler::isDuplicateReferenceError($duplicate));
-expectSame('so is its message alone', true,
-    PaymentHoodHandler::isDuplicateReferenceError('ProviderReferenceId already used, paymentId : 3111'));
-expectSame('another refusal is not', false,
-    PaymentHoodHandler::isDuplicateReferenceError('{"title":"One or more validation errors occurred."}'));
 
 @rmdir($root . '/modules/gateways/callback');
 @rmdir($root . '/modules/gateways');

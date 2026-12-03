@@ -161,7 +161,7 @@ function paymenthood_getConnectionStatus()
 function paymenthood_getManageSandboxGatewaysLink()
 {
     $sandboxAppId = PaymentHoodHandler::getGatewaySandboxAppId();
-    $manageUrl = PaymentHoodHandler::paymenthood_ConsoleUrl() . '/' . urlencode($sandboxAppId) . '/gateways';
+    $manageUrl = PaymentHoodHandler::consoleGatewaysUrl((string) $sandboxAppId);
     return '<a href="' . htmlspecialchars($manageUrl) . '" 
                 target="_blank"
                 style="padding:8px 16px;background:#28a745;color:white;border-radius:4px;text-decoration:none;display:inline-block;">
@@ -172,7 +172,7 @@ function paymenthood_getManageSandboxGatewaysLink()
 function paymenthood_getManageLiveGatewaysLink()
 {
     $liveAppId = PaymentHoodHandler::getGatewayLiveAppId();
-    $manageUrl = PaymentHoodHandler::paymenthood_ConsoleUrl() . '/' . urlencode($liveAppId) . '/gateways';
+    $manageUrl = PaymentHoodHandler::consoleGatewaysUrl((string) $liveAppId);
     return '<a href="' . htmlspecialchars($manageUrl) . '" 
                 target="_blank"
                 style="padding:8px 16px;background:#28a745;color:white;border-radius:4px;text-decoration:none;display:inline-block;">
@@ -204,137 +204,13 @@ function paymenthood_link($params)
             'error' => $ex->getMessage()
         ]);
 
-        if ($ex instanceof PaymentHoodAppInactiveException || PaymentHoodHandler::isAppInactiveError($ex)) {
-            $inactiveAppId = $ex instanceof PaymentHoodAppInactiveException ? $ex->getAppId() : null;
-            return PaymentHoodHandler::renderAppInactiveError($inactiveAppId, PaymentHoodHandler::extractAppInactiveErrorMessage($ex));
+        if ($ex instanceof PaymentHoodAppInactiveException) {
+            return PaymentHoodHandler::renderAppInactiveError($ex->getAppId(), $ex->getMessage());
         }
 
         // Stay on the same invoice page and show message
         return '<div class="alert alert-danger">Error: ' . htmlspecialchars($ex->getMessage()) . '</div>';
     }
-}
-
-function paymenthood_appendInvoiceNote($invoiceId, $text)
-{
-    try {
-        $existing = Capsule::table('tblinvoices')
-            ->where('id', (int) $invoiceId)
-            ->value('notes');
-
-        $existing = is_string($existing) ? trim($existing) : '';
-        $newNotes = $existing !== '' ? ($existing . "\n" . $text) : $text;
-
-        Capsule::table('tblinvoices')
-            ->where('id', (int) $invoiceId)
-            ->update(['notes' => $newNotes]);
-
-        PaymentHoodHandler::safeLogModuleCall('gateway_invoice_note_appended', [
-            'invoiceId' => $invoiceId
-        ], [
-            'appendedTextLength' => strlen($text)
-        ]);
-
-        return true;
-    } catch (\Throwable $e) {
-        PaymentHoodHandler::safeLogModuleCall('gateway_invoice_note_append_error', [
-            'invoiceId' => $invoiceId
-        ], [
-            'error' => $e->getMessage()
-        ]);
-        return false;
-    }
-}
-
-/**
- * POST to a PaymentHood refund endpoint.
- *
- * Both /refund and /mark-as-refund take every argument as a query parameter
- * and no request body, so this only needs the fully-built URL.
- *
- * @return array{body: string, httpCode: int, data: array}
- */
-function paymenthood_refundApiPost($url, $token)
-{
-    $ch = curl_init($url);
-    curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-    curl_setopt($ch, CURLOPT_POST, true);
-    curl_setopt($ch, CURLOPT_POSTFIELDS, '');
-    curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 10);
-    curl_setopt($ch, CURLOPT_TIMEOUT, 30);
-    curl_setopt($ch, CURLOPT_HTTPHEADER, [
-        "Authorization: Bearer {$token}",
-        'Content-Type: application/json',
-        'Accept: application/json',
-    ]);
-
-    $body = curl_exec($ch);
-    $httpCode = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    curl_close($ch);
-
-    $body = $body === false ? '' : (string) $body;
-    $data = json_decode($body, true);
-
-    return [
-        'body'     => $body,
-        'httpCode' => $httpCode,
-        'data'     => is_array($data) ? $data : [],
-    ];
-}
-
-/**
- * Pull the typed error envelope out of a PaymentHood API response.
- *
- * Failures come back as {"TypeName":..., "TypeFullName":..., "Message":...,
- * "Data":{}} rather than a plain status, so a bare HTTP code says nothing about
- * what went wrong.
- */
-function paymenthood_refundApiError(array $response)
-{
-    $pick = function (array $keys) use ($response) {
-        foreach ($keys as $key) {
-            if (isset($response[$key]) && $response[$key] !== '' && $response[$key] !== []) {
-                return $response[$key];
-            }
-        }
-        return null;
-    };
-
-    return array_filter([
-        'typeName'     => $pick(['TypeName', 'typeName']),
-        'typeFullName' => $pick(['TypeFullName', 'typeFullName']),
-        'message'      => $pick(['Message', 'message', 'error', 'detail', 'title']),
-        'data'         => $pick(['Data', 'data']),
-        'errors'       => $pick(['Errors', 'errors']),
-    ], function ($value) {
-        return $value !== null;
-    });
-}
-
-/**
- * Human-readable one-liner describing an API failure, for the thrown exception
- * and therefore for the message WHMCS shows the admin.
- */
-function paymenthood_refundErrorSummary($httpCode, array $response, $rawBody)
-{
-    $error = paymenthood_refundApiError($response);
-
-    $parts = [];
-    if (!empty($error['typeName'])) {
-        $parts[] = (string) $error['typeName'];
-    }
-    if (!empty($error['message']) && (empty($error['typeName']) || strpos((string) $error['message'], (string) $error['typeName']) === false)) {
-        $parts[] = (string) $error['message'];
-    }
-    if (!empty($error['errors'])) {
-        $parts[] = 'errors=' . json_encode($error['errors']);
-    }
-
-    if ($parts === []) {
-        $raw = trim((string) $rawBody);
-        $parts[] = $raw === '' ? 'empty response body' : substr($raw, 0, 300);
-    }
-
-    return 'HTTP ' . (int) $httpCode . ' - ' . implode(': ', $parts);
 }
 
 function paymenthood_refund($params)
@@ -350,7 +226,6 @@ function paymenthood_refund($params)
         // Gateway Credentials
         $credentials = PaymentHoodHandler::getGatewayCredentials();
         $appId = $credentials['appId'];
-        $token = $credentials['token'];
 
         PaymentHoodHandler::safeLogModuleCall('gateway_refund_initiated', [
             'invoiceId' => $invoiceId,
@@ -388,196 +263,9 @@ function paymenthood_refund($params)
             ];
         }
 
-        // 2. Get payment by referenceId to check canRefund status
-        $getUrl = PaymentHoodHandler::paymenthood_getPaymentBaseUrl()
-            . "/apps/{$appId}/payments/referenceId:{$invoiceId}";
-
-        $ch = curl_init($getUrl);
-        curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-        curl_setopt($ch, CURLOPT_HTTPHEADER, [
-            "Authorization: Bearer {$token}",
-            "Content-Type: application/json"
-        ]);
-        $response = curl_exec($ch);
-        $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        curl_close($ch);
-
-        $paymentData = json_decode($response, true) ?: [];
-        $paymentData['_httpCode'] = $httpCode;
-
-        PaymentHoodHandler::safeLogModuleCall('gateway_refund_get_payment', [
-            'invoiceId' => $invoiceId,
-            'url' => $getUrl
-        ], [
-            'httpCode' => $paymentData['_httpCode'] ?? null,
-            'paymentId' => $paymentData['paymentId'] ?? null,
-            'canRefund' => $paymentData['canRefund'] ?? null,
-            'status' => $paymentData['status'] ?? null
-        ]);
-
-        if (empty($paymentData['paymentId'])) {
-            return [
-                'status' => 'error',
-                'rawdata' => 'Payment not found in PaymentHood'
-            ];
-        }
-
-        $paymentId = $paymentData['paymentId'];
-        $canRefund = $paymentData['canRefund'] ?? false;
-
-        // Authenticator code the operator typed into the refund form, if any.
-        // Both endpoints accept it as an optional `otpCode` query parameter.
-        $otpCode = PaymentHoodHandler::readRefundOtpCode();
-
-        // 3. Build the request. Both endpoints live on the App API and take
-        //    their arguments as query parameters, with no request body.
-        if ($canRefund) {
-            // Real refund through the provider.
-            $action = 'refund';
-            $path = "/apps/{$appId}/payments/{$paymentId}/refund";
-            $query = [];
-        } else {
-            // Book-only refund; the money is returned to the customer by hand.
-            $action = 'mark-as-refund';
-            $path = "/apps/{$appId}/payments/{$paymentId}/mark-as-refund";
-            // `description` is REQUIRED on this endpoint.
-            $query = ['description' => 'WHMCS Refund Request - Invoice #' . $invoiceId];
-        }
-
-        if ($otpCode !== '') {
-            $query['otpCode'] = $otpCode;
-        }
-
-        $requestUrl = PaymentHoodHandler::paymenthood_getPaymentAppBaseUrl() . $path;
-        if ($query !== []) {
-            $requestUrl .= '?' . http_build_query($query);
-        }
-
-        $call = paymenthood_refundApiPost($requestUrl, $token);
-        $response = $call['data'];
-        $httpCode = $call['httpCode'];
-        $response['_httpCode'] = $httpCode;
-
-        PaymentHoodHandler::safeLogModuleCall('gateway_refund_execute', [
-            'paymentId' => $paymentId,
-            'action' => $action,
-            // Never log the URL directly: it carries the operator's otpCode.
-            'url' => PaymentHoodHandler::paymenthood_getPaymentAppBaseUrl() . $path,
-            'method' => 'POST',
-            'otpSupplied' => $otpCode !== '',
-        ], [
-            'httpCode' => $httpCode,
-            'paymentState' => $response['paymentState'] ?? null,
-            'refundId' => $response['refundId'] ?? null,
-            // The API reports failures as a typed envelope in the body. Without
-            // these two the log only ever showed a bare status code.
-            'apiError' => paymenthood_refundApiError($response),
-            'rawResponse' => substr($call['body'], 0, 2000),
-        ]);
-
-        // Separate entry for non-2xx so failures are findable without reading
-        // every successful refund call.
-        if ($httpCode < 200 || $httpCode >= 300) {
-            PaymentHoodHandler::safeLogModuleCall('gateway_refund_api_error', [
-                'invoiceId' => $invoiceId,
-                'paymentId' => $paymentId,
-                'action' => $action,
-                'otpSupplied' => $otpCode !== '',
-            ], [
-                'httpCode' => $httpCode,
-                'summary' => paymenthood_refundErrorSummary($httpCode, $response, $call['body']),
-                'apiError' => paymenthood_refundApiError($response),
-                'rawResponse' => substr($call['body'], 0, 2000),
-            ]);
-        }
-
-        // 4. Two-factor gate. The endpoints answer with a typed exception
-        //    envelope instead of a plain status, so this must be checked
-        //    before any success/failure interpretation. Anything other than a
-        //    rejected code falls through to the ordinary failure path below.
-        $twoFactor = PaymentHoodHandler::detectTwoFactorError($call['body']);
-
-        if ($twoFactor === PaymentHoodHandler::REFUND_2FA_INVALID_CODE) {
-            $message = $otpCode === ''
-                ? 'This refund requires a two-factor authentication code. Enter the 6-digit code from '
-                    . 'your Google Authenticator app and submit the refund again. No money has been moved.'
-                : 'The two-factor authentication code was rejected — it is incorrect or has expired. '
-                    . 'Enter a fresh 6-digit code from your Google Authenticator app and try again. '
-                    . 'No money has been moved.';
-
-            PaymentHoodHandler::flagRefund2fa(
-                PaymentHoodHandler::REFUND_2FA_INVALID_CODE,
-                $invoiceId,
-                $message
-            );
-
-            PaymentHoodHandler::safeLogModuleCall('gateway_refund_2fa_required', [
-                'invoiceId' => $invoiceId,
-                'paymentId' => $paymentId,
-                'action' => $action,
-                'otpSupplied' => $otpCode !== '',
-            ], ['httpCode' => $httpCode]);
-
-            return ['status' => 'error', 'rawdata' => $message];
-        }
-
-        // 5. Interpret the result.
-        if ($canRefund) {
-            $refundStatus = $response['paymentState'] ?? '';
-
-            if ($refundStatus === 'Refunded' || $refundStatus === 'Refunding') {
-                $refundTransactionId = $response['refundId'] ?? ('refund_' . $paymentId);
-
-                paymenthood_appendInvoiceNote($invoiceId, 'Refund processed via PaymentHood (Transaction: ' . $refundTransactionId . '). Amount: $' . number_format($refundAmount, 2) . ' ' . $currency . '. Please manually update invoice status if needed.');
-
-                PaymentHoodHandler::safeLogModuleCall('gateway_refund_success', [
-                    'invoiceId' => $invoiceId,
-                    'paymentId' => $paymentId,
-                    'amount' => $refundAmount
-                ], [
-                    'refundId' => $refundTransactionId,
-                    'status' => $refundStatus
-                ]);
-
-                // WHMCS handles refund recording automatically
-                return [
-                    'status' => 'success',
-                    'transid' => $refundTransactionId,
-                    'rawdata' => $response
-                ];
-            }
-
-            throw new \Exception('Refund failed. ' . ($refundStatus !== ''
-                ? 'Payment state: ' . $refundStatus
-                : paymenthood_refundErrorSummary($httpCode, $response, $call['body'])));
-        }
-
-        if ($httpCode >= 200 && $httpCode < 300) {
-            $refundTransactionId = 'manual_refund_' . $paymentId;
-
-            paymenthood_appendInvoiceNote($invoiceId, 'MARKED AS REFUNDED via PaymentHood (Transaction: ' . $refundTransactionId . '). Amount: $' . number_format($refundAmount, 2) . ' ' . $currency . '. WARNING: Money was NOT automatically returned to customer - YOU MUST REFUND MANUALLY. Please update invoice status after manual refund is completed.');
-
-            PaymentHoodHandler::safeLogModuleCall('gateway_refund_success', [
-                'invoiceId' => $invoiceId,
-                'paymentId' => $paymentId,
-                'amount' => $refundAmount
-            ], [
-                'refundId' => $refundTransactionId,
-                'manualRefund' => true
-            ]);
-
-            // WHMCS handles refund recording automatically
-            return [
-                'status' => 'success',
-                'transid' => $refundTransactionId,
-                'rawdata' => $response
-            ];
-        }
-
-        throw new \Exception('Mark as refund failed. '
-            . paymenthood_refundErrorSummary($httpCode, $response, $call['body']));
-
+        return paymenthood_refundV2($invoiceId, (string) $transactionId, $refundAmount, (string) $currency, (string) $appId);
     } catch (\Throwable $e) {
+        // Its class and message: a trace holds the arguments of every call, a key among them.
         PaymentHoodHandler::safeLogModuleCall(
             'gateway_refund_exception',
             [
@@ -586,8 +274,8 @@ function paymenthood_refund($params)
                 'amount' => $params['amount'] ?? null
             ],
             [
+                'class' => get_class($e),
                 'error' => $e->getMessage(),
-                'trace' => $e->getTraceAsString()
             ]
         );
 
@@ -596,4 +284,290 @@ function paymenthood_refund($params)
             'rawdata' => $e->getMessage()
         ];
     }
+}
+
+/**
+ * A refund: the payment of the WHMCS transaction being refunded, in the app the invoice records it was paid in (the mode
+ * in use may have changed since), refunded whole and in its own currency. Its reference is the refund's, not the try's
+ * (PaymentHoodInvoice::refundReference()): a try sent again after an answer lost on its way names the same refund, which
+ * PaymentHood answers, or sends on where it stopped, and WHMCS records; one that failed or was rejected gives way to the
+ * next. An answer lost, or that names no status, is read back by the reference before it is taken as lost. WHMCS records
+ * nothing of a refund whose answer stays lost: its event books it once the answer had its time
+ * (PaymentHoodInvoice::bookRefunds()). The shop's key needs its "Refund payments" scope, and a refund above the shop's
+ * daily limits waits for a person's approval in PaymentHood's console, while WHMCS records nothing.
+ *
+ * @param string $transactionId The WHMCS transaction's id: the payment's id, or the number the merchant API's version 1
+ *                              gave a payment it made before this store moved to version 2.
+ * @param mixed $refundAmount What WHMCS was asked to refund.
+ * @param string $currency The invoice's currency.
+ * @param string $currentAppId The app of the mode in use, for an invoice that records none.
+ */
+function paymenthood_refundV2(int $invoiceId, string $transactionId, $refundAmount, string $currency, string $currentAppId): array
+{
+    try {
+        $recordedAppId = PaymentHoodInvoice::customField($invoiceId, 'paymenthood_app_id');
+    } catch (\Throwable $e) {
+        return paymenthood_refundNotRecordedV2($invoiceId, 'The invoice\'s PaymentHood app could not be read. No money was moved.');
+    }
+
+    $notConnected = function (string $appId) use ($invoiceId): array {
+        return paymenthood_refundNotRecordedV2($invoiceId, 'The invoice was paid in PaymentHood app ' . $appId . ', which this WHMCS '
+            . 'holds no current key of (not connected to it, or connected before 1.5.0: connect it again under Addons > PaymentHood '
+            . 'Connection). Refund the payment in PaymentHood\'s console. No money was moved.');
+    };
+
+    $payment = null;
+    if (ctype_digit($transactionId) && $recordedAppId === '') {
+        // Recorded before the store moved to version 2, under the number version 1 gave its payment, which version 2 does
+        // not know, by an invoice that names no app: its payment is found by the invoice's reference in both apps, and
+        // refunded only where exactly one has it, as the mode in use may not be the one it was paid in.
+        $matches = [];
+        $asked = 0;
+        foreach (PaymentHoodV2::connection()['apps'] as $app) {
+            if ($app['appId'] === '' || !PaymentHoodV2::isKey($app['key'])) {
+                continue;
+            }
+
+            $asked++;
+            $found = PaymentHoodV2::findPayment($app['appId'], $app['key'], (string) $invoiceId);
+            if (!$found['known']) {
+                return paymenthood_refundNotRecordedV2($invoiceId, 'PaymentHood could not be asked for the payment ('
+                    . PaymentHoodV2::describe($found['reply']) . '). No money was moved.');
+            }
+
+            if ($found['payment'] !== null) {
+                $matches[] = ['appId' => $app['appId'], 'key' => $app['key'], 'payment' => $found['payment']];
+            }
+        }
+
+        if ($asked === 0) {
+            return $notConnected($currentAppId);
+        }
+
+        if (count($matches) > 1) {
+            return paymenthood_refundNotRecordedV2($invoiceId, 'Invoice #' . $invoiceId . ' has a payment in both the live and the '
+                . 'sandbox app of PaymentHood, and names neither: refund the one it was paid by in PaymentHood\'s console. No money was moved.');
+        }
+
+        $appId = $matches[0]['appId'] ?? $currentAppId;
+        $key = $matches[0]['key'] ?? '';
+        $payment = $matches[0]['payment'] ?? null;
+        $read = ['status' => 404, 'json' => null, 'error' => ''];
+    } else {
+        $appId = $recordedAppId !== '' ? $recordedAppId : $currentAppId;
+        $key = PaymentHoodV2::appKey($appId);
+        if (!PaymentHoodV2::isKey($key)) {
+            return $notConnected($appId);
+        }
+
+        // The transaction names its payment; one recorded under a number is the invoice's, found by its reference.
+        $read = PaymentHoodV2::call('GET', $appId, $key, ['payments', $transactionId]);
+        if ($read['status'] === 200 && is_array($read['json']) && ($read['json']['paymentId'] ?? null) === $transactionId) {
+            $payment = $read['json'];
+        } elseif ($read['status'] === 404 && ctype_digit($transactionId)) {
+            $found = PaymentHoodV2::findPayment($appId, $key, (string) $invoiceId);
+            $payment = $found['payment'];
+            $read = $found['reply'];
+        }
+    }
+
+    if ($payment === null || !is_string($payment['paymentId'] ?? null)) {
+        return paymenthood_refundNotRecordedV2($invoiceId, $read['status'] === 200 || $read['status'] === 404
+            ? 'Payment ' . $transactionId . ' was not found in PaymentHood. No money was moved.'
+            : 'PaymentHood could not be asked for the payment (' . PaymentHoodV2::describe($read) . '). No money was moved.');
+    }
+
+    // Only the invoice's own payment is refunded from it: a transaction id typed by hand may name another invoice's.
+    if (($payment['referenceId'] ?? null) !== (string) $invoiceId) {
+        return paymenthood_refundNotRecordedV2($invoiceId, 'Payment ' . $transactionId . ' is not invoice #' . $invoiceId
+            . '\'s in PaymentHood. No money was moved.');
+    }
+
+    // A payment taken in another currency than the invoice's, or in one not known, is not refunded from it.
+    $paymentCurrency = strtoupper(trim((string) ($payment['capturedAmount']['currency'] ?? $payment['amount']['currency'] ?? '')));
+    $invoiceCurrency = strtoupper(trim($currency));
+    if ($paymentCurrency === '' || $invoiceCurrency === '' || $paymentCurrency !== $invoiceCurrency) {
+        return paymenthood_refundNotRecordedV2($invoiceId, 'The payment was taken in ' . ($paymentCurrency !== '' ? $paymentCurrency : 'a currency PaymentHood did not tell')
+            . ', the invoice is in ' . ($invoiceCurrency !== '' ? $invoiceCurrency : 'a currency WHMCS did not tell')
+            . ': refund the payment in PaymentHood\'s console. No money was moved.');
+    }
+
+    // PaymentHood refunds a payment whole. WHMCS lets the admin ask for a part, which would refund all of it.
+    $whole = PaymentHoodV2::moneyValue($payment['capturedAmount'] ?? $payment['amount'] ?? null);
+    if (round(abs((float) $refundAmount - $whole), 2) >= 0.01) {
+        return paymenthood_refundNotRecordedV2($invoiceId, 'PaymentHood refunds a payment whole: '
+            . PaymentHoodV2::money($whole) . ' ' . ($paymentCurrency !== '' ? $paymentCurrency : $currency)
+            . '. Refund that amount, or record a part as a refund made outside WHMCS. No money was moved.');
+    }
+
+    $paymentId = $payment['paymentId'];
+    $tries = PaymentHoodV2::refunds($appId, $key, $paymentId);
+    if ($tries === null) {
+        return paymenthood_refundNotRecordedV2($invoiceId, 'PaymentHood could not be asked for the payment\'s refunds. No money was '
+            . 'moved: refund again.');
+    }
+
+    $referenceId = PaymentHoodInvoice::refundReference($invoiceId, $transactionId, $tries);
+    $reply = PaymentHoodV2::call('POST', $appId, $key, ['payments', $paymentId, 'refunds'], [], [
+        'referenceId' => $referenceId,
+        'reason' => 'WHMCS refund of invoice #' . $invoiceId,
+    ]);
+
+    $refund = is_array($reply['json']) ? $reply['json'] : [];
+    $refundId = isset($refund['refundId']) && is_string($refund['refundId']) ? $refund['refundId'] : '';
+    $refundStatus = isset($refund['status']) && is_string($refund['status']) ? $refund['status'] : '';
+    $problem = PaymentHoodV2::problem($reply);
+    PaymentHoodHandler::safeLogModuleCall('gateway_refund_execute', [
+        'invoiceId' => $invoiceId,
+        'paymentId' => $paymentId,
+        'referenceId' => $referenceId,
+        'apiVersion' => 2,
+    ], [
+        'httpCode' => $reply['status'],
+        'refundId' => $refundId !== '' ? $refundId : null,
+        'refundStatus' => $refundStatus !== '' ? $refundStatus : null,
+        'code' => $problem['code'] !== '' ? $problem['code'] : null,
+        'detail' => $problem['detail'] !== '' ? $problem['detail'] : null,
+    ]);
+
+    // 201 a new refund, 202 one that waits for a person, 200 the refund this reference named before, as it is now.
+    $isAnswered = $reply['status'] >= 200 && $reply['status'] < 300;
+    if ($isAnswered && $refundId !== '' && in_array($refundStatus, PaymentHoodV2::REFUND_STATUSES, true)) {
+        return paymenthood_refundOutcomeV2($invoiceId, $refund, $referenceId, $refundAmount, $currency, false);
+    }
+
+    if ($reply['status'] === 202 && $refundStatus === 'awaitingApproval') {
+        return paymenthood_refundOutcomeV2($invoiceId, $refund, $referenceId, $refundAmount, $currency, false);
+    }
+
+    // No answer, a server's error, or an answer that names no refund in a status this module knows: the try is read back
+    // by its reference before it is taken as lost. PaymentHood may have made it; or its provider refused it, which can come
+    // back as a 500, even one that names the provider's capability, with the refund recorded failed.
+    if ($reply['status'] === 0 || $reply['status'] >= 500 || $isAnswered) {
+        $lost = !$isAnswered ? PaymentHoodV2::describe($reply)
+            : 'HTTP ' . $reply['status'] . ($refundId !== '' ? ' naming no status this module knows' : ' without its refund');
+        $tries = PaymentHoodV2::refunds($appId, $key, $paymentId);
+        $try = $tries !== null ? PaymentHoodV2::refundOfReference($tries, $referenceId) : null;
+        if ($try !== null) {
+            return paymenthood_refundOutcomeV2($invoiceId, $try, $referenceId, $refundAmount, $currency, true);
+        }
+
+        PaymentHoodInvoice::appendNote($invoiceId, PaymentHoodInvoice::unansweredRefundNote($referenceId));
+
+        // None found is no proof none is made: a proxy may answer while PaymentHood still works on the try, and makes it after.
+        if ($tries !== null) {
+            return paymenthood_refundNotRecordedV2($invoiceId, 'PaymentHood shows no refund of this try yet (' . $lost . '), so '
+                . 'it may still be made. Check the payment in PaymentHood\'s console before refunding it any other way. Refund again '
+                . 'here is safe: the retry names the same refund, so PaymentHood answers it rather than make another, and WHMCS '
+                . 'records it.');
+        }
+
+        return paymenthood_refundNotRecordedV2($invoiceId, 'The refund\'s answer was lost (' . $lost . '), and PaymentHood could '
+            . 'not be asked for it since, so it may have been made. Refund again: the retry names the same refund, so PaymentHood '
+            . 'answers it rather than make another, and WHMCS records it. Without a retry, PaymentHood\'s event books it in this '
+            . 'invoice, if it was made.');
+    }
+
+    $byCode = [
+        'alreadyRefunded' => 'PaymentHood refunded this payment already, or its refund is on its way. No money was moved now.',
+        'paymentNotRefundable' => 'PaymentHood refunds a captured payment only, and this one is not. No money was moved.',
+        'refundOnItsWay' => 'A refund of this payment made outside this WHMCS is on its way: see the payment in PaymentHood\'s console. No money was moved now.',
+        'refundAwaitingApproval' => 'A refund of this payment waits for a person\'s approval on the Shops page of PaymentHood\'s console. No money was moved now.',
+        'refundOutcomeUnknown' => 'The outcome of this payment\'s last refund was lost at its provider: a person checks it there and records it in PaymentHood\'s console. No money was moved now.',
+    ];
+
+    if (PaymentHoodV2::isAppInactive($reply)) {
+        $message = 'PaymentHood app is inactive. Please review the project in the PaymentHood console. No money was moved.';
+    } elseif ($reply['status'] === 403) {
+        $message = 'This shop\'s key may not refund. Turn on "Refund payments" for the shop on the Shops page of PaymentHood\'s console, '
+            . 'then refund again. No money was moved.';
+    } elseif ($reply['status'] === 409 && isset($byCode[$problem['code']])) {
+        $message = $byCode[$problem['code']];
+    } elseif ($problem['code'] === 'providerCapability') {
+        $message = 'This payment\'s provider can\'t refund through PaymentHood. Refund it in the provider\'s dashboard, then use '
+            . 'Mark as refund on the payment in PaymentHood\'s console: the invoice is then marked Refunded. No money was moved.';
+    } else {
+        $message = 'PaymentHood refused the refund (' . PaymentHoodV2::describe($reply) . '). No money was moved.';
+    }
+
+    return paymenthood_refundNotRecordedV2($invoiceId, $message);
+}
+
+/**
+ * A try's refund, as PaymentHood answered it or read it back. One made, or answered on its way, is WHMCS's to record (a
+ * pending one at once, as WHMCS books a refund), unless its event booked it in the invoice meanwhile. One read back on its
+ * way may have stopped before PaymentHood sent it, which only a retry of its reference goes on from: it is not recorded.
+ *
+ * @param array $refund A v2 refund.
+ * @param bool $isReadBack Read back after an answer that was lost, or named no status this module knows.
+ */
+function paymenthood_refundOutcomeV2(int $invoiceId, array $refund, string $referenceId, $refundAmount, string $currency,
+    bool $isReadBack): array
+{
+    $refundId = isset($refund['refundId']) && is_string($refund['refundId']) ? $refund['refundId'] : '';
+    $status = isset($refund['status']) && is_string($refund['status']) ? $refund['status'] : '';
+
+    if ($refundId !== '' && ($status === 'succeeded' || ($status === 'pending' && !$isReadBack))) {
+        $claim = PaymentHoodInvoice::claimRefund($invoiceId, $refundId, $status, PaymentHoodV2::money($refundAmount), $currency);
+        if ($claim === 'booked') {
+            return paymenthood_refundNotRecordedV2($invoiceId, 'PaymentHood made the refund (' . $refundId . '), and it is already '
+                . 'booked in this invoice: its event booked it. Nothing more was recorded.');
+        }
+
+        if ($claim === 'taken') {
+            return paymenthood_refundNotRecordedV2($invoiceId, 'PaymentHood made the refund (' . $refundId . '), and another request '
+                . 'is booking it in this invoice now: refresh the invoice. Nothing more was recorded; if the refund does not show '
+                . 'among the invoice\'s transactions in two minutes, refund again, which books it.');
+        }
+
+        if ($claim !== 'claimed') {
+            return paymenthood_refundNotRecordedV2($invoiceId, 'PaymentHood made the refund (' . $refundId . ', ' . $status . '), '
+                . 'but this WHMCS could not record it now. Refund again: the retry names the same refund, and WHMCS records it.');
+        }
+
+        return [
+            'status' => 'success',
+            'transid' => $refundId,
+            'rawdata' => $refund,
+        ];
+    }
+
+    if ($status === 'pending') {
+        return paymenthood_refundNotRecordedV2($invoiceId, 'The refund\'s answer was lost, and the refund is on its way in '
+            . 'PaymentHood, where it may have stopped before it was sent. Refund again: the retry names the same refund, so '
+            . 'PaymentHood answers it, or sends it on where it stopped, and WHMCS records it. Nothing was recorded in WHMCS now.');
+    }
+
+    // A refund above the shop's daily limits waits for a person. WHMCS records nothing of it: its event books it once made.
+    if ($status === 'awaitingApproval') {
+        PaymentHoodInvoice::appendNote($invoiceId, PaymentHoodInvoice::awaitingRefundNote($referenceId));
+        return paymenthood_refundNotRecordedV2($invoiceId, 'The refund is above this shop\'s daily refund limits in PaymentHood, '
+            . 'so it waits for a person\'s approval on the Shops page of PaymentHood\'s console. Nothing was recorded in WHMCS: '
+            . 'once the refund is approved and made, PaymentHood\'s event marks the invoice Refunded and adds the refund to its '
+            . 'transactions.');
+    }
+
+    if ($status === 'unknown') {
+        return paymenthood_refundNotRecordedV2($invoiceId, 'The refund\'s outcome was lost at its provider: a person checks it '
+            . 'there and records it in PaymentHood\'s console. Nothing was recorded in WHMCS: once it is recorded as made, '
+            . 'PaymentHood\'s event books it in this invoice.');
+    }
+
+    $reason = isset($refund['failureReason']) && is_string($refund['failureReason']) ? ': ' . $refund['failureReason'] : '';
+    return paymenthood_refundNotRecordedV2($invoiceId, 'The refund in PaymentHood ended ' . ($status !== '' ? $status : 'without a status')
+        . $reason . '. Nothing was recorded in WHMCS.');
+}
+
+/**
+ * A v2 refund that WHMCS does not record: told to the admin in a dialog on the next admin page (WHMCS itself says only
+ * that the refund failed), and in the gateway log.
+ */
+function paymenthood_refundNotRecordedV2(int $invoiceId, string $message): array
+{
+    PaymentHoodHandler::flagRefundNotice($invoiceId, $message);
+
+    return [
+        'status' => 'error',
+        'rawdata' => $message,
+    ];
 }

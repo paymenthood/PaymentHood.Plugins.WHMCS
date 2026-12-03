@@ -26,11 +26,9 @@ if (!class_exists('PaymentHoodHandler')) {
     }
     require_once $handlerPath;
 }
-if (!class_exists('PaymentHoodHandler') || !method_exists('PaymentHoodHandler', 'paymenthood_ConsoleUrl')) {
-    throw new \RuntimeException('PaymentHoodHandler::paymenthood_ConsoleUrl() not available');
+if (!class_exists('PaymentHoodHandler') || !method_exists('PaymentHoodHandler', 'consolePaymentUrl')) {
+    throw new \RuntimeException('PaymentHoodHandler::consolePaymentUrl() not available');
 }
-
-$paymenthoodConsoleUrl = rtrim((string) PaymentHoodHandler::paymenthood_ConsoleUrl(), '/');
 
 $reportdata = [];
 $reportdata['title'] = 'PaymentHood Transactions';
@@ -135,10 +133,7 @@ try {
         $paymenthoodAppId = isset($row->paymenthood_app_id) ? trim((string) $row->paymenthood_app_id) : '';
         $paymenthoodPaymentId = isset($row->paymenthood_payment_id) ? trim((string) $row->paymenthood_payment_id) : '';
         if ($paymenthoodAppId !== '' && $paymenthoodPaymentId !== '') {
-            $detailsUrl = $paymenthoodConsoleUrl
-                . '/' . rawurlencode($paymenthoodAppId)
-                . '/payments/detail?appId=' . rawurlencode($paymenthoodAppId)
-                . '&paymentId=' . rawurlencode($paymenthoodPaymentId);
+            $detailsUrl = PaymentHoodHandler::consolePaymentUrl($paymenthoodAppId, $paymenthoodPaymentId);
             $detailsCell = '<a class="btn btn-default btn-sm" target="_blank" rel="noopener noreferrer" href="' . htmlspecialchars($detailsUrl) . '">Details</a>';
         }
 

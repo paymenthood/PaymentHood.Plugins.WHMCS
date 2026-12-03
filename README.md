@@ -26,7 +26,7 @@
 
 ### Security & Reliability
 - **Admin-Only Connection**: Only a signed-in WHMCS administrator can connect the shop to a PaymentHood project, connect it to another one, or disconnect it; no public page can
-- **Webhook Authentication**: Bearer token validation for incoming webhooks, plus HMAC signature validation when a signing secret is stored
+- **Event Authentication**: Each event of PaymentHood's is checked by its Bearer token and its Standard Webhooks signature
 - **Secure Credential Storage**: Encrypted storage of API credentials
 - **Comprehensive Logging**: Detailed module call logging for debugging
 - **Error Handling**: Graceful fallback mechanisms
@@ -51,12 +51,17 @@ PaymentHood.Plugins.WHMCS/
     ├── addons/
     │   ├── paymenthood/
     │   │   ├── paymenthoodhandler.php                           # Core handler class (business logic)
+    │   │   ├── paymenthoodv2.php                                # PaymentHood's merchant API v2: calls, payments, events
+    │   │   ├── paymenthoodinvoice.php                           # A payment's state applied to its WHMCS invoice
+    │   │   ├── paymenthoodcallback.php                          # The callback's answers: events and the customer's return
     │   │   └── templates/
     │   │       ├── connection-status.php                        # Which project is connected (admin pages)
     │   │       └── manage-subscription.tpl                      # Customer-facing subscription UI
     │   └── paymenthoodconnect/                                  # "PaymentHood Connection" addon module
     │       ├── paymenthoodconnect.php                           # Admin page: connect, connect to another project, disconnect
-    │       └── paymenthoodconnection.php                        # The connect protocol and the stored connection
+    │       ├── paymenthoodconnection.php                        # The connect protocol and the stored connection
+    │       ├── paymenthood-logo.png                             # Addon logo
+    │       └── whmcs.json                                       # Addon metadata for Apps & Integrations
     │
     ├── gateways/
     │   ├── paymenthood.php                                      # Gateway configuration & entry point
@@ -94,32 +99,39 @@ WHMCS loads this file on public pages too (the callback, the cart, an invoice), 
 The **PaymentHood Connection** addon module is the admin page (**Addons → PaymentHood Connection**) where the shop is connected to a PaymentHood project, connected to another project, or disconnected. WHMCS opens an addon's admin page only for a signed-in administrator whose role was given access to it, and every action on the page is a form post that carries WHMCS's CSRF token.
 
 **How a connect works:**
-1. The admin presses **Connect PaymentHood**. The plugin makes a random state and a secret code verifier, keeps them in the admin's WHMCS session for 15 minutes, and sends the browser to `https://console.paymenthood.com/connect` with the SHA-256 of the verifier (the code challenge) and the address to come back to
-2. On PaymentHood's console the merchant signs in, chooses one of their projects (or makes their first) and confirms
-3. The console sends the browser back with the project id and a code that lives one minute. The plugin checks the admin, the pending connect and its state, uses the pending connect up, and only then trades the code and the verifier for the project's two app keys, server to server (`POST /api/projects/{projectId}/connections`)
-4. The project id and name, both app ids, both keys and both webhook signing secrets are stored together, and only for a complete answer; each app is then told the webhook token (`PATCH /api/apps/{appId}`)
+1. The admin presses **Connect PaymentHood**. The plugin makes a random state and a secret code verifier, keeps them in the admin's WHMCS session for 15 minutes, and sends the browser to `https://console.paymenthood.com/connect` with the SHA-256 of the verifier (the code challenge), the address to come back to, and `apiVersion=2`: it asks for keys of PaymentHood's merchant API v2
+2. On PaymentHood's console the merchant signs in, chooses one of their projects (or makes their first) and its shop, and confirms
+3. The console sends the browser back with the project id and a code that lives one minute. The plugin checks the admin, the pending connect and its state, uses the pending connect up, and only then trades the code and the verifier for the project's two app keys, server to server (`POST /api/projects/{projectId}/connections` with `{"codeVerifier": "...", "apiVersion": 2}`)
+4. The project id and name, both app ids, both keys (`ph_live_…` and `ph_sandbox_…`), both shop ids and both webhook signing secrets are stored together, and only for a complete answer; each app's shop is then subscribed to its payment events, with the callback's address and the webhook token as its Bearer token (`PUT /api/apps/{appId}/shops/{shopId}/event-subscription`, with that app's key)
+
+An answer of anything but merchant API v2 keys (`ph_…`), each with its shop and its signing secret, is refused, and nothing of it is stored.
 
 **Key Functions:**
 - `paymenthoodconnect_output()` - The admin page and its three actions (connect, callback, disconnect)
 - `PaymentHoodConnection::storeConnection()` / `clearConnection()` - Stores or removes the connection in one database transaction
-- `PaymentHoodConnection::registerWebhook()` - Tells an app which token to send with its webhooks
+- `PaymentHoodConnection::subscribeEvents()` - Subscribes an app's shop to its payment events
 
 ---
 
-#### 🔄 **Callback Handler** (`modules/gateways/callback/paymenthood.php`)
+#### 🔄 **Callback Handler** (`modules/gateways/callback/paymenthood.php`, its answers made by `modules/addons/paymenthood/paymenthoodcallback.php`)
 Handles payment notifications and return URLs:
-- **POST requests**: Webhook notifications from PaymentHood
-- **GET requests**: Customer return after payment
+- **POST requests**: Events from PaymentHood's merchant API v2 (a CloudEvent per change of a payment, `payment.updated`, or a `test` event). A body of another shape (a webhook of the merchant API's version 1, which is gone) is refused with 400
+- **GET requests**: Customer return after payment, sent on to the invoice's page, which says paid only once the invoice is paid
 
-**Payment State Processing:**
-- `Captured` → Marks invoice as paid, applies payment
-- `Failed` → Cancels invoice, logs failure
-- `Processing` → Maintains pending state
+**Payment State Processing** (`modules/addons/paymenthood/paymenthoodinvoice.php`, class `PaymentHoodInvoice`, one path for the customer's return, an event and the renewal cron; the payment's `status` in brackets):
+- `Captured` (`captured`, ready to fulfil) → Records the captured amount, in the currency it was captured in, once (the WHMCS transaction id is PaymentHood's payment id, the fee PaymentHood's plus the gateway's), and accepts every pending order of the invoice once it is paid; a part captured leaves the invoice with its balance and its orders pending. A payment that tells no captured amount or currency is not recorded (it is logged for an admin), and one recorded before the store moved to version 2, under the number version 1 gave it, is not recorded again under its id
+- `Refunded` (`captured` with a refunded amount) → Marks the invoice refunded, its notes kept with the refund below them, only where WHMCS recorded the payment's capture on the invoice (by its id, or a capture recorded under the number version 1 gave its payment). Each succeeded refund WHMCS did not record is added to the invoice's transactions once, by its refund id, in the invoice's currency only, naming the capture it refunds (its `refundid`, as WHMCS's own refund does). A refund started from WHMCS is WHMCS's to record from its answer: it is left to that answer for 10 minutes, and to WHMCS's write for 2 minutes after a request claimed it (the event answered 503 meanwhile), then added, its answer lost, its claiming request ended without WHMCS's write, or its refund made after a person's approval. A payment refunded with no succeeded refund yet is applied again later, and a refund recorded here that failed since is noted on the invoice for an admin to reverse
+- `Failed` (`failed`, `canceled`, `expired`) → Cancels a new order's invoice, then every pending order of it (an invoice cancelled already has its orders cancelled on the event's next delivery); a renewal invoice stays unpaid, and its customer is mailed once per payment. A payment that expired unused sends no "payment failed" mail
+- Anything else (`created`, `pending`, `authorized`, or captured and held for review or disputed) → Changes nothing yet; nor does a payment in a status this version does not know, or without its id
+
+An invoice is bound to the app it was last sent to pay in (its `paymenthood_app_id`, written before the customer is sent to pay or a renewal is charged): a payment of the other app changes nothing of it, and a capture so left is logged for an admin.
+
+Every step that changes an invoice runs under the invoice's lock and reads the invoice, its custom fields and its notes again inside it, and every answer of WHMCS is checked. A step that did not go through (the lock not taken, WHMCS refusing, the database) leaves the payment unapplied: an event is answered 503 and PaymentHood sends it again (in production a live app's 8 times over about 28 hours; on stage, and a sandbox app's, for 15 minutes), the customer's return shows the invoice's pending page, and an invoice whose status, or kind (a renewal or a new order), could not be read is never cancelled.
 
 **Security Features:**
 - Webhook token validation via Bearer authentication (constant-time comparison)
-- Webhook signature validation (HMAC-SHA256 over the timestamp and the raw request body, 5 minute window) when a signing secret is stored for the active app. A webhook with a missing, malformed, stale or wrong signature is refused with HTTP 401 and the invoice is not touched. Without a stored secret only the Bearer token is checked, as before.
-- The webhook body is not trusted for payment state: the callback re-reads the payment from the PaymentHood API
+- An event is checked by its Standard Webhooks signature (`webhook-id`, `webhook-timestamp` within 5 minutes, `webhook-signature`), with the signing secret of the app its `source` names. The live app's events are always taken; the sandbox app's only while the store is in sandbox mode (others are answered 200 and skipped), so a test payment never settles or cancels an invoice of a live store. An unsigned, stale or wrongly signed event, one of an app this store is not connected to, or holds no current key of (a connection made before 1.5.0), or one whose payment names no invoice of this WHMCS, is refused and no invoice is touched. It is answered 2xx only when it was processed, 4xx when it can never be, 5xx when it may be later (PaymentHood sends it again)
+- The event's body is not trusted for payment state: the callback re-reads the payment from the PaymentHood API (an event's by its id, which must be the event's), and takes an invoice by its number alone, as the module writes it
 - Payment is recorded once per PaymentHood transaction, under a per-invoice lock
 - A captured payment is not recorded automatically if the invoice is Cancelled or in a different currency; it is logged for admin review
 - HTTPS-only communication
@@ -137,8 +149,14 @@ Central business logic class containing:
 **System Integration:**
 - `getGatewayCredentials()` - Retrieves stored API credentials
 - `getSystemUrl()` - Dynamic URL generation
-- `callApi()` - Generic API communication wrapper
 - `paymenthood_getPaymentBaseUrl()`, `paymenthood_getPaymentAppBaseUrl()`, `paymenthood_ConsoleUrl()` - PaymentHood's addresses: production's, or another deployment's from `configuration.php` (see [Another PaymentHood Deployment](#another-paymenthood-deployment))
+
+**Merchant API v2** (`modules/addons/paymenthood/paymenthoodv2.php`, class `PaymentHoodV2`): the store calls version 2 at `https://merchant-api.paymenthood.com/v2/apps/{appId}` with its shop's key (`ph_…`, from a connect of 1.5.0 or later). A store that still holds a version 1 token, from a connect before 1.5.0, makes no call with it: its admin pages say to connect again, a payment start shows the customer a plain message and tells the admins why, and a renewal is not charged. Every call has a 10 second connect timeout and a 30 second total timeout (a renewal's charge 60 seconds); a refusal is a problem (RFC 9457), logged by its status, code and trace id, never with the key.
+- A payment starts as `POST /v2/apps/{appId}/payments` (the invoice's id as its reference and its order, the amount, automatic capture, the customer with their telephone in E.164, the return address) and `POST .../payments/{paymentId}/checkout-sessions`, whose link the customer is sent to. The invoice's open payment gets a new session while it asks what the invoice asks now (its amount due and currency); one made for another amount, or one that ended, is shown as ended, and the admins hear of the first. Only the invoice's own payment, with its id, is opened, and the invoice is bound to the payment's app first
+- A payment is made for an unpaid invoice alone
+- The invoice's payment is looked up as `GET /v2/apps/{appId}/payments?referenceId={invoiceId}&pageSize=1`; an answer without its list, an entry that is no payment, or a payment of another reference, leaves it unknown: the renewal cron charges nothing then. The invoice page and the checkout keep credit and the other payment methods blocked while the invoice's payment may still be paid or settle (created, pending, authorized, captured and not recorded yet, or unknown); once it failed, was canceled, expired or was refunded, the client pays another way. The app's status is `GET /v2/apps/{appId}`; only the app of the mode in use marks the app inactive on the admin pages, or clears it
+- Links into PaymentHood's console go to the app's pages: `/apps/{appId}/gateways`, `/apps/{appId}/payments/{paymentId}` (by the payment's id, or the number version 1 gave a payment it made) and `/apps/{appId}/billing` (an inactive app's project)
+- The checkout page's list of gateways still comes from the console API (`GET /api/apps/{appId}/payment-profiles/payment-checkout-methods`, which the shop's key reads with its `profiles.read` scope), as v2's own list has no icons and no checkout groups
 
 **Subscription Detection:**
 - Automatically identifies recurring services
@@ -150,7 +168,7 @@ Central business logic class containing:
 Automated background task that:
 - Runs after each WHMCS cron execution
 - Identifies unpaid invoices with due dates matching subscription renewal dates
-- Attempts automatic payment using saved payment methods
+- Attempts automatic payment using saved payment methods: on v2, `POST /v2/apps/{appId}/payments` with `savedPaymentMethod: {}` (the customer's default saved method), charged within the call for the invoice's balance (what is left to pay), in its client's currency (the store's default only for a client that names none); the payment's event records it. WHMCS is asked again before the charge: an invoice paid, moved to another gateway or given to another client since the batch chose it is not charged. An invoice whose payment is paid, failed, or a checkout payment nobody paid is not charged again, nor one whose balance, currency or payment could not be read, or whose client or client's currency is not in WHMCS (the next run tries again)
 - Processes only invoices with recurring billing cycles
 - Logs all auto-payment attempts
 
@@ -188,10 +206,14 @@ Smarty template for subscription management:
    /path/to/whmcs/includes/hooks/paymenthood-cron-hook.php
    /path/to/whmcs/includes/hooks/paymenthood-payment-profiles-hook.php
    /path/to/whmcs/modules/addons/paymenthood/paymenthoodhandler.php
+   /path/to/whmcs/modules/addons/paymenthood/paymenthoodv2.php
+   /path/to/whmcs/modules/addons/paymenthood/paymenthoodinvoice.php
    /path/to/whmcs/modules/addons/paymenthood/templates/connection-status.php
    /path/to/whmcs/modules/addons/paymenthood/templates/manage-subscription.tpl
    /path/to/whmcs/modules/addons/paymenthoodconnect/paymenthoodconnect.php
    /path/to/whmcs/modules/addons/paymenthoodconnect/paymenthoodconnection.php
+   /path/to/whmcs/modules/addons/paymenthoodconnect/paymenthood-logo.png
+   /path/to/whmcs/modules/addons/paymenthoodconnect/whmcs.json
    /path/to/whmcs/modules/gateways/paymenthood.php
    /path/to/whmcs/modules/gateways/callback/paymenthood.php
    /path/to/whmcs/modules/gateways/paymenthood/get-payment-profiles.php
@@ -224,10 +246,12 @@ Finish the connect within 15 minutes, in the browser you started it in. The addr
 - **Utilities → Logs → Module Log** has a `connect_completed` entry for the module `paymenthood`
 - Test with a sample invoice. A shop connected for the first time starts in sandbox mode; untick **Use Sandbox Mode** in the gateway settings to take live payments
 
-### Upgrading from 1.3.x or earlier
-Upload all the new files over the old ones. A shop that an earlier version activated needs no reconnect: its app IDs, keys and webhook signing secrets stay where they were stored, so it keeps taking payments, in the sandbox or live mode it was in. The gateway does not need the addon to take payments.
+### Upgrading to 1.5.1
+From 1.5.0, upload the new files over the old ones: the shop stays connected. From any earlier version, the update is the same two steps:
+1. Upload all the new files over the old ones, `modules/addons/paymenthood/paymenthoodv2.php`, `paymenthoodinvoice.php` and `paymenthoodcallback.php` among them. `modules/addons/paymenthood/templates/invoice-continue.php` is no longer used, and may be deleted.
+2. Connect the shop again: open **Addons → PaymentHood Connection**, click **Connect to another project** and choose the same project and its shop. Coming from 1.3.x or earlier, first activate the **PaymentHood Connection** addon and give your administrator role access to it, as in Step 3: it replaces the **Activate PaymentHood** button.
 
-The **Activate PaymentHood** button is gone. To see the connection, connect to another project, fetch new keys or disconnect, activate the **PaymentHood Connection** addon as in Step 3. Until the shop is connected again its project is shown by its ID alone, because earlier versions did not store the project's name. Versions before 1.4.0 can no longer be connected, because PaymentHood no longer answers their activation.
+Until the shop is connected again, it takes no PaymentHood payments: PaymentHood's merchant API now has version 2 alone, and an earlier version's keys were version 1 tokens. The connection page and the gateway settings say so. The connect stores the shop's keys and its project's name, subscribes the shop to its payment events, and keeps the shop's mode (sandbox or live) and its other settings. Payments made before stay as they are: a refund of one finds it by its invoice, and a capture recorded before is never recorded twice. When a subscription fails, the connection page says so as a failed step, naming the app, and **Utilities → Logs → Module Log** (`gateway_event_subscription_completed`) has PaymentHood's answer: connect again to the same project.
 
 ---
 
@@ -244,17 +268,28 @@ Neither changes **Use Sandbox Mode**: a shop keeps the mode it had. Only a shop 
 A connect stores, together and only when PaymentHood's answer is complete:
 - **Project**: The project's ID and name
 - **App IDs**: Your live and your sandbox PaymentHood application identifiers
-- **Access Tokens**: One bearer token (API key) per app
+- **Access Tokens**: One key per app: a merchant API v2 key of the app's shop (`ph_live_…`, `ph_sandbox_…`)
+- **Shop IDs**: The shop each key is of, in each app (`LiveShopId`, `SandboxShopId`)
 - **Webhook Token**: Auto-generated for webhook authentication, one per connected project. A connect to another project makes a new one
 - **Webhook Signing Secret**: Received from PaymentHood at the connect, one per app (sandbox and live). Stored with the app credentials, never shown back and never logged
 
-### Webhook Configuration
-Webhooks are automatically registered when the shop is connected:
-- **Endpoint**: `https://yourdomain.com/modules/gateways/callback/paymenthood.php`
-- **Authentication**: Bearer token (auto-generated), plus the HMAC signature when a signing secret is stored
-- **Events**: Payment state changes
+### Payment Events
+Each shop is subscribed to its payment events when it is connected:
+- **Endpoint**: `https://yourdomain.com/modules/gateways/callback/paymenthood.php` (your WHMCS System URL)
+- **Events**: an event is a CloudEvent with the payment's id; the callback reads the payment back and acts on it. It carries the webhook token as its Bearer token and is signed per Standard Webhooks with the app's signing secret
 
-The signing secret is fetched only during a connect. If the secret is rotated in PaymentHood, open **Addons → PaymentHood Connection**, click **Connect to another project** and choose the same project again, so WHMCS picks up the new one; until then signed webhooks are refused with 401. Plugin installs that have not been connected since signing was introduced keep working on the Bearer token alone.
+The signing secret is fetched only during a connect. If the secret is rotated in PaymentHood, open **Addons → PaymentHood Connection**, click **Connect to another project** and choose the same project again, so WHMCS picks up the new one; until then its events are refused with 401.
+
+### Refunds
+A refund from the WHMCS admin area (**Refund through Gateway**) refunds the payment of the WHMCS transaction being refunded, whole. The transaction's id is the payment's: it is read (`GET /v2/apps/{appId}/payments/{paymentId}`) in the app the invoice records it was paid in, whichever mode the store is in now (a transaction recorded before the store moved to version 2, a number, is the invoice's payment, found by its reference), with its refunds (`GET .../payments/{paymentId}/refunds`), and refunded as `POST .../payments/{paymentId}/refunds` with the refund's own reference, one per refund of the transaction, not per try: `invoice-{id}-refund-{8 hex digits of the transaction}-{n}`. A try sent again names the same refund while that refund is on its way, made and not recorded in the invoice, waiting for approval, or of an outcome lost at its provider: PaymentHood answers it, or sends it on where it stopped, rather than make another, so **Refund again** is always safe. After one that failed, was rejected or is recorded, the next number. No refund is made where the payment's refunds could not be read:
+- The shop's key refunds only with the shop's **Refund payments** scope, which is off by default: turn it on for the shop on the **Shops** page of PaymentHood's console. No two-factor code is asked
+- A refund above the shop's daily refund limits waits for a person's approval on that page. WHMCS records nothing until then, and the admin is told so; once it is made, PaymentHood's event marks the invoice Refunded and adds the refund to its transactions
+- A refund answered made, or on its way at its provider, is recorded in WHMCS at once, as WHMCS books a refund, and noted on the invoice first, with the time: that note is the request's claim of the refund for 2 minutes. One that PaymentHood's event recorded meanwhile is refused as recorded already, so WHMCS adds no second row; so is one a second request answers while the first one's claim holds (a double click, two admins), whose admin is told to refresh the invoice. A claim older than 2 minutes is a request's that ended without WHMCS's write: **Refund again** takes it over, and WHMCS records the refund. If its provider fails a refund recorded on its way, the invoice notes it and the module log tells an admin to reverse its transaction by hand: WHMCS keeps no undo of a refund
+- An answer that was lost (no answer, a server's error) or that names no status this module knows, a 202 among them, is read back by the reference first. A refund made is recorded; one its provider refused, which can come back as a 500, tells why; one on its way may have stopped before PaymentHood sent it, and **Refund again** records it. None found is no proof none is made, as a proxy may answer while PaymentHood still works on the try: the invoice notes it, and the admin is sent to the payment in PaymentHood's console before refunding any other way. One that could not be read back either (a list holding an entry that is no refund among them) is noted on the invoice, and the admin is told to refund again
+- PaymentHood's event adds a refund started from WHMCS that WHMCS did not record once it is 10 minutes old and no request's claim of it holds, noted or claimed on the invoice or not; before that, the event is answered 503 and PaymentHood sends it again. In production a live app's event is sent 8 times over about 28 hours, but on stage, and a sandbox app's, for 15 minutes: there a refund whose answer was lost is recorded by **Refund again**, or by hand. A refund an admin added by hand under another id stands for it, and is not added again; a refund's id on another invoice, or as money in, is not this invoice's
+- A part of a payment, a payment of another invoice, or one taken in another currency than the invoice's (or in one PaymentHood or WHMCS did not tell), is refused before PaymentHood is asked, as PaymentHood refunds a payment whole
+- A payment whose provider cannot refund through PaymentHood is refunded in the provider's dashboard, then recorded with **Mark as refund** on the payment in PaymentHood's console; the invoice is then marked Refunded
+- What WHMCS does not record (an approval to wait for, a lost answer, a refund recorded already, a scope to turn on, a payment refunded already, a refund on its way that was made outside this WHMCS, which the admin finds in PaymentHood's console) is shown to the admin in a dialog, and written to the gateway log
 
 ### Cron Configuration
 Ensure WHMCS cron is running regularly:
@@ -300,35 +335,43 @@ All operations are logged via WHMCS's `logModuleCall()`:
 - `processUnpaidInvoices` - Cron execution
 - `connect_started`, `connect_completed`, `connect_disconnected` - A connect was started or completed, or the shop was disconnected (with the admin, the project ID and the app IDs)
 - `connect_refused` - A connect or disconnect that did not go through, with its reason (`invalid_token`, `no_pending`, `pending_expired`, `state_mismatch`, `code_expired`, `code_refused`, `project_closed`, `incomplete_answer`, ...)
+- `gateway_event_subscription_completed` - A shop's subscription to its payment events at a connect, with its result
+- `callback_event_v2_refused` - An event that was not taken, with its reason (`bearer_mismatch`, `signature_mismatch`, `signature_outside_window`, `unknown_app`, `app_not_v2`, `not_an_invoice`, `unknown_invoice`, `payment_not_read`, `payment_mismatch`, ...); `callback_event_v2_skipped` - one taken with nothing to do (`test`, `type_skipped`, `sandbox_event_in_live_mode`)
+- `callback_invoice_lock_not_taken`, `callback_whmcs_refused`, `callback_refund_answer_awaited` - A payment not applied now, as the invoice's lock was not taken, WHMCS refused a step (with WHMCS's message), or a refund started from WHMCS is not booked by WHMCS yet; a later callback applies it
+- `callback_payment_of_another_app`, `callback_captured_amount_unknown`, `callback_refund_not_booked`, `callback_refund_failed_after_booking` - What an admin settles by hand (their note starts with ATTENTION where money moved): a payment of another app than the one the invoice was sent to pay in, a capture PaymentHood told no amount or currency of, a refund in another currency than the invoice's, a refund recorded in WHMCS that failed since
+- `api_v2_refused` - A merchant API v2 call that was refused, with its status, problem code and trace id
 
-The connect never logs the code, the code verifier, the state, a key, the webhook token, a signing secret or the address it was called with.
+The connect never logs the code, the code verifier, the state, a key, the webhook token, a signing secret or the address it was called with. No call logs a key, and a checkout session's link, the payer's own, is logged by its session id alone.
 
 ### Plain-PHP Checks
-Seven scripts check the parts that need no WHMCS and no network; each exits 1 when an expectation fails:
+Ten scripts check the parts that need no WHMCS and no network; each exits 1 when an expectation fails:
 ```bash
 php tests/connect-check.php              # connecting, disconnecting, and what may be logged
-php tests/webhook-signature-check.php    # webhook signature verification
+php tests/v2-callback-check.php          # v2 events: Bearer token, signature, app by source and mode, the payment's state
+php tests/callback-check.php             # the callback's answers: an event 200 only once processed, else 503; the return's page
+php tests/invoice-apply-check.php        # what a payment's state does to its invoice: record, accept, cancel, refund, bind, retry
+php tests/merchant-api-check.php         # the v2 calls (payment, renewal, refund, app state); a version 1 token calls nothing
 php tests/captured-payment-check.php     # when a captured payment is recorded
-php tests/order-payload-check.php        # the order sent with a payment: categories PaymentHood accepts
+php tests/order-payload-check.php        # the order sent with a payment: what it says it is for
 php tests/checkout-failure-check.php     # how a customer's failed checkout reaches the administrators
-php tests/payment-start-check.php        # where a payment may start, and how a used invoice is told apart
+php tests/payment-start-check.php        # where a payment may start
 php tests/service-address-check.php      # PaymentHood's addresses, and another deployment's from configuration.php
 ```
 
 ### Another PaymentHood Deployment
 The module calls PaymentHood's production. A test WHMCS can call another PaymentHood deployment instead, by defining all three of its addresses in WHMCS's `configuration.php`:
 ```php
-define('PAYMENTHOOD_API_URL', 'https://api.example.test/api/v1');              // payments
+define('PAYMENTHOOD_API_URL', 'https://api.example.test');                      // payments (the merchant API)
 define('PAYMENTHOOD_CONSOLE_API_URL', 'https://console-api.example.test/api'); // connecting, apps, payment methods
 define('PAYMENTHOOD_CONSOLE_URL', 'https://console.example.test');             // the console's pages and links
 ```
-All three or none: with a partial set, or an address that is not `https://`, every PaymentHood call fails with an error that names the constant. A store defines none of them. After a switch, connect again under **Addons → PaymentHood Connection**, as a project and its keys belong to one deployment.
+All three or none: with a partial set, or an address that is not `https://`, every PaymentHood call fails with an error that names the constant. A store defines none of them. The merchant API is called at `PAYMENTHOOD_API_URL`'s origin (`https://api.example.test/v2/apps/...`); an address written for an earlier version, ending in `/api/v1`, works as it is. After a switch, connect again under **Addons → PaymentHood Connection**, as a project and its keys belong to one deployment.
 
 ### Testing Checklist
 - [ ] Connection to a PaymentHood project successful
 - [ ] Connect to another project and Disconnect work
-- [ ] Manual payment creates hosted page
-- [ ] Webhook authentication works
+- [ ] A payment opens PaymentHood's checkout
+- [ ] Events are taken (Bearer token and signature)
 - [ ] Payment state updates invoice
 - [ ] Cron processes due invoices
 - [ ] Duplicate payment handling
@@ -340,7 +383,7 @@ All three or none: with a partial set, or an address that is not `https://`, eve
 
 ### Best Practices
 1. **HTTPS Required**: All communication must use TLS/SSL
-2. **Webhook Validation**: Always validates the Bearer token; also validates the HMAC signature when a signing secret is stored
+2. **Event Validation**: Validates each event's Bearer token and its Standard Webhooks signature
 3. **SQL Injection Prevention**: Uses Capsule ORM with parameterized queries
 4. **XSS Protection**: All output is HTML-escaped
 5. **CSRF Protection**: WHMCS built-in token validation
@@ -356,7 +399,8 @@ All three or none: with a partial set, or an address that is not `https://`, eve
 ### Token Security
 - Access tokens never exposed to frontend
 - Webhook tokens use cryptographically secure random generation
-- The webhook signing secret is used as the literal `whsec_...` string and is compared in constant time; a refusal is logged with its reason (`missing`, `malformed`, `outside_window`, `mismatch`), never with the secret, the header or the body
+- An event's signature is checked as Standard Webhooks has it: HMAC-SHA256 with the key the `whsec_…` secret stands for (its base64), over the event's id, timestamp and raw body, compared in constant time
+- A refused event is logged with its reason (`signature_missing`, `signature_mismatch`, `signature_outside_window`, ...), never with the secret, the header or the body
 - Bearer authentication for all API calls
 
 ---
@@ -371,11 +415,11 @@ All three or none: with a partial set, or an address that is not `https://`, eve
 4. "PaymentHood's code ran out": the code lives one minute; start the connect again
 5. Any other refusal is named, with its reason, in **Utilities → Logs → Module Log** as `connect_refused`
 
-### Issue: Webhooks Not Received
+### Issue: Events Not Received
 **Solutions**:
 1. Verify webhook URL is accessible externally
 2. Check firewall/security rules
-3. Ensure webhook token was registered during the connect (the connection page warns when it was not; connect again to the same project)
+3. Ensure the shop's events were subscribed at the connect (the connection page says when they were not; connect again to the same project)
 4. Review module logs for authentication failures
 
 ### Issue: Duplicate Payment Errors
@@ -441,7 +485,35 @@ This plugin is proprietary software provided by PaymentHood. All rights reserved
 
 ## 🔄 Version History
 
-### Version 1.4.1 (Current)
+### Version 1.5.1 (Current)
+- Fix: a refund made from WHMCS whose answer was lost is recorded once, and never twice. Before, WHMCS recorded nothing of it, and its event took it for one WHMCS had recorded and was answered as processed, so it was never added to the invoice's transactions; and as each try had a reference of its own, **Refund again** could not bring it back. Now a refund has one reference, not one per try: **Refund again** names the same refund, PaymentHood answers it rather than make another, and WHMCS records it. A refund that failed or was rejected gives way to the next. An answer lost, or naming no status this module knows, is read back by the reference first: a provider's refusal, which can come back as a 500, tells its reason, and a try PaymentHood shows no refund of yet sends the admin to PaymentHood's console before refunding any other way. A second request of the same refund, before WHMCS wrote the first one's row, records nothing; after 2 minutes, **Refund again** takes over a claim whose request ended without WHMCS's write, and records the refund. A refund started from WHMCS that WHMCS did not record is added by its event once it is 10 minutes old, noted on the invoice or not: until then its event is answered 503, and PaymentHood sends it again (in production for about 28 hours, on stage and for a sandbox app for 15 minutes). One WHMCS was answered for is left to WHMCS while its request's claim holds (2 minutes), and one the event recorded meanwhile is refused as recorded already, so WHMCS adds no second row. A refund whose answer was lost under 1.5.0 was taken by its event then: add it to the invoice's transactions by hand.
+- Fix: a refund the event adds names the capture it refunds, as WHMCS's own refund does, so WHMCS no longer offers that capture for another refund. A refund's id is looked for in the invoice's own transactions only, never on another invoice or as money in; another payment's refund on the invoice no longer stands for this payment's; and a refund an admin added by hand under another id stands for it, where its event used to fail for a day.
+- Fix: a refund WHMCS recorded at once, on its way at its provider, that its provider failed after is noted on the invoice and logged for an admin to reverse by hand, as WHMCS keeps no undo of a refund.
+- Change: a refund on its way that was made outside this WHMCS sends the admin to PaymentHood's console.
+
+### Version 1.5.0
+- New: the module calls PaymentHood's merchant API version 2, alone: PaymentHood no longer serves version 1. A connect asks for keys of the project's shop (`ph_live_…`, `ph_sandbox_…`), stores them with the shop's id, and subscribes the shop to its payment events. A payment starts as a payment with a checkout session, a renewal charges the customer's default saved method within the call, and the invoice follows the payment's events (CloudEvents, signed per Standard Webhooks, checked with the signing secret of the app the event names). The live app's events are always taken, the sandbox app's only in sandbox mode, so a test payment never settles or cancels an invoice of a live store.
+- Connect again after updating: a shop connected by an earlier version holds version 1 tokens, which PaymentHood no longer takes, so it takes no payment until an administrator connects it again under **Addons → PaymentHood Connection**; its admin pages say so. A connect whose event subscription failed says so as a failed step, naming the app.
+- Refunds: the payment of the WHMCS transaction being refunded, in the app the invoice records; a shop's key refunds with the shop's **Refund payments** scope and no two-factor code; a refund above the shop's daily limits waits for a person's approval in PaymentHood's console, and the admin is told so, and once made it is added to the invoice's transactions. A part of a payment, or a payment in another currency than the invoice's, is refused, as PaymentHood refunds a payment whole.
+- Fix: a captured payment is recorded by the amount captured, never the amount asked for; its orders are accepted only once its invoice is paid, every pending one; a failed payment never cancels an invoice whose status or kind could not be read, and cancels its orders only once the invoice is cancelled; a failed renewal mails its customer once per payment; a refund keeps the invoice's notes, and changes only an invoice WHMCS recorded the payment's capture on. Each runs under the invoice's lock, with the invoice's custom fields and notes read and written inside it, and a step WHMCS or the database refused is tried again with the event's next delivery. The renewal cron records a payment it finds paid the same way.
+- Removed: version 1's paths: its hosted page and auto-payment, its webhooks and their HMAC signature, and the authenticator code of its refunds (the refund form's code field and its dialog). A body of another shape than an event is refused with 400.
+- Fix: the renewal cron charges the invoice's balance (what is left to pay, never the total) in its client's currency. The currency was read from a column WHMCS's invoices do not have, so a renewal named none.
+- Fix: the customer's return says a payment succeeded only once its invoice is paid; a part paid shows the invoice pending.
+- Fix: an open payment made before its invoice changed (another amount or currency) is never paid for the old amount: the invoice is shown as one that can no longer be paid online, and the admins are told. A renewal is charged only while WHMCS still answers it as an unpaid PaymentHood invoice of its client.
+- Change: the invoice page and the checkout block credit and the other payment methods only while the invoice's payment may still be paid or settle; an invoice whose PaymentHood payment failed, was canceled, expired or was refunded is paid another way.
+- Fix: no exception's trace is logged any more (the class and the message are), as a trace holds the arguments of every call.
+- Fix: links into PaymentHood's console open the console's pages again (`/apps/{appId}/gateways`, `/apps/{appId}/payments/{paymentId}`, `/apps/{appId}/billing`), where the old addresses showed "Nothing at this address".
+- Fix: every call to PaymentHood has a 10 second connect timeout and a 30 second total timeout (a renewal's charge 60 seconds), where a call that hung used to hold the page or the cron.
+- Fix: an event of a payment WHMCS has already recorded no longer logs an "already paid, may be double-charged" warning.
+- Fix: the module runs on PHP 7.4 again, as it says: a PHP 8 named argument in the cron's auto-payment made PHP 7.4 refuse the whole handler file.
+
+### Version 1.4.2
+- Security: the customer's return from the payment page names its invoice by its number alone. Before, a crafted return
+  address could name another invoice's payment, and its state (paid, failed or refunded) was applied to the invoice it
+  named: an unpaid invoice could be cancelled with its order. Every address the module builds to read a payment now
+  encodes its parts. Update to this version.
+
+### Version 1.4.1
 - Fix: WHMCS's own invoice mails, its cron, the admin area and API requests no longer start a PaymentHood payment. Before, drawing an invoice mail's pay link started one (WHMCS draws it for every invoice mail, even when the template doesn't show it); nobody used it, PaymentHood cancelled it about an hour later, and as PaymentHood takes one payment per invoice, the invoice could no longer be paid and its renewal was lost. A payment now starts only when the customer pays: the invoice page's **Pay Now** button, or the page the checkout leads to. The checkout's own submission, which draws the order's mails, starts none.
 - Fix: a payment that PaymentHood cancelled because nobody used it is recorded as expired, not failed. The invoice's note reads `Payment provider state: Expired`, a renewal invoice no longer sends the customer an "Invoice Payment Failed" mail, and a new order's invoice is cancelled with the note `Payment expired unused via PaymentHood`.
 - Fix: a customer whose invoice already has a PaymentHood payment is no longer told to try again later. Paying again, or a checkout, resumes the payment in progress: the module asks PaymentHood each time, where it used to remember the payment's address in the customer's session, which outlived the payment. An invoice whose payment failed or expired says that it can no longer be paid online and asks the customer to contact the shop, and the shop's administrators get the report (once a day per invoice).
