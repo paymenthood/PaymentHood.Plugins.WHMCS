@@ -21,6 +21,12 @@ final class PaymentHoodV2
     const TIMEOUT = 30;
     const CHARGE_TIMEOUT = 60;
 
+    /**
+     * Seconds for a payment's read under its invoice's lock: fewer than the 10 another request waits for that lock
+     * (PaymentHoodHandler::acquireInvoiceLock()), so a slow answer does not turn the request beside it away.
+     */
+    const LOCKED_READ_TIMEOUT = 8;
+
     /** How far an event's signed time may be from this clock, either way. */
     const EVENT_TOLERANCE_SECONDS = 300;
 
@@ -299,13 +305,17 @@ final class PaymentHoodV2
 
     /**
      * A payment as the plugin acts on it (PaymentHoodInvoice::apply()). state: 'Captured' (paid and ready to fulfil:
-     * recorded), 'Refunded', 'Failed' (failed, canceled or expired), or another word for a payment still on its way, held
-     * for review or disputed: nothing is changed for it. One without its id, or in a status this plugin does not know, is
-     * not actionable.
+     * recorded), 'Refunded' (in full or in part: isRefundedInFull tells which), 'Failed' (failed, canceled or expired), or
+     * another word for a payment still on its way, held for review, disputed or on hold. One without its id, or in a
+     * status this plugin does not know, is not actionable.
+     *
+     * A payment's first read may show several steps at once, as a store reads it when told it changed, and may never see
+     * the state between: isReversed is a captured payment whose money went back (refunded in full, or a dispute lost).
      *
      * @return array{state: string, stateLabel: string, status: string, actionable: bool, apiVersion: int, isOpen: bool,
      *     isUnusedExpiry: bool, transactionId: string, paymentId: string, fee: float, provider: string|null, amount: mixed,
-     *     currency: mixed, capturedAmount: mixed, capturedCurrency: mixed, raw: array}
+     *     currency: mixed, capturedAmount: mixed, capturedCurrency: mixed, refundedAmount: mixed, refundedCurrency: mixed,
+     *     isReady: bool, review: string|null, dispute: string|null, isRefundedInFull: bool, isReversed: bool, raw: array}
      */
     public static function view(array $payment): array
     {
@@ -313,6 +323,7 @@ final class PaymentHoodV2
         $isReady = ($payment['readyForFulfillment'] ?? false) === true;
         $review = $payment['review']['status'] ?? null;
         $dispute = $payment['dispute']['status'] ?? null;
+        $isRefundedInFull = $status === 'captured' && self::isRefundedInFull($payment);
 
         if ($status === 'captured') {
             if (self::moneyValue($payment['refundedAmount'] ?? null) > 0) {
@@ -337,9 +348,17 @@ final class PaymentHoodV2
         $paymentId = isset($payment['paymentId']) && is_string($payment['paymentId']) ? $payment['paymentId'] : '';
         $provider = $payment['gateway']['type'] ?? null;
 
+        if ($state === 'Failed') {
+            $stateLabel = ucfirst($status);
+        } elseif ($state === 'Refunded' && !$isRefundedInFull) {
+            $stateLabel = self::refundLabel($payment);
+        } else {
+            $stateLabel = $state;
+        }
+
         return [
             'state' => $state,
-            'stateLabel' => $state === 'Failed' ? ucfirst($status) : $state,
+            'stateLabel' => $stateLabel,
             'status' => $status,
             'actionable' => $paymentId !== '' && in_array($status, self::STATUSES, true),
             // Read by no code of this version: a file of the dual-path 1.5.0 that runs beside this one for the moment of
@@ -358,8 +377,107 @@ final class PaymentHoodV2
             // What was taken, and in what: never the amount asked for in its place (PaymentHoodInvoice::apply()).
             'capturedAmount' => $payment['capturedAmount']['value'] ?? null,
             'capturedCurrency' => $payment['capturedAmount']['currency'] ?? null,
+            'refundedAmount' => $payment['refundedAmount']['value'] ?? null,
+            'refundedCurrency' => $payment['refundedAmount']['currency'] ?? null,
+            // The one flag to fulfil on: captured, and no review hold, refund, dispute or unknown outcome touches it.
+            'isReady' => $isReady,
+            'review' => is_string($review) ? $review : null,
+            'dispute' => is_string($dispute) ? $dispute : null,
+            'isRefundedInFull' => $isRefundedInFull,
+            'isReversed' => $isRefundedInFull || ($status === 'captured' && $dispute === 'lost'),
             'raw' => $payment,
         ];
+    }
+
+    /**
+     * Whether a payment's money went back whole: refunded at least what was captured, in the same currency, compared to
+     * the last decimal v2 gives (a currency of three decimals among them), with no refund on its way and no operation of
+     * an outcome unknown. A refund in part, one still moving, or one of a capture that tells no amount (never taken as the
+     * amount asked for) or of nothing captured, is not.
+     */
+    public static function isRefundedInFull(array $payment): bool
+    {
+        $comparison = self::compareRefund($payment);
+        return $comparison !== null && $comparison >= 0
+            && ($payment['pendingOperation'] ?? null) !== 'refund' && ($payment['lastOperationResult'] ?? null) !== 'unknown';
+    }
+
+    /**
+     * A refund that is not in full, named by its amounts: in part where less than the capture went back; otherwise its
+     * outcome unknown or on its way, as v2 says; or to check, where the capture tells no amount, or another currency.
+     */
+    private static function refundLabel(array $payment): string
+    {
+        $comparison = self::compareRefund($payment);
+        if ($comparison !== null && $comparison < 0) {
+            return 'Refunded in part';
+        }
+
+        if (($payment['lastOperationResult'] ?? null) === 'unknown') {
+            return 'Refund outcome unknown';
+        }
+
+        return ($payment['pendingOperation'] ?? null) === 'refund' ? 'Refund on its way' : 'Refund to check';
+    }
+
+    /**
+     * What a payment refunded against what it captured (compareMoney()): null where it refunded nothing, captured nothing,
+     * either tells no amount or currency, or they are of other currencies.
+     */
+    private static function compareRefund(array $payment): ?int
+    {
+        $refunded = $payment['refundedAmount'] ?? null;
+        $captured = $payment['capturedAmount'] ?? null;
+        $currency = function ($money): string {
+            return is_array($money) && is_string($money['currency'] ?? null) ? strtoupper(trim($money['currency'])) : '';
+        };
+        if ($currency($refunded) === '' || $currency($refunded) !== $currency($captured)
+            || self::compareMoney($refunded['value'] ?? null, '0') !== 1 || self::compareMoney($captured['value'] ?? null, '0') !== 1) {
+            return null;
+        }
+
+        return self::compareMoney($refunded['value'] ?? null, $captured['value'] ?? null);
+    }
+
+    /**
+     * Two amounts as v2 gives them (decimal strings: "12.50", "10.005"), compared to their last decimal, never through a
+     * float: -1, 0 or 1; null where either is no such amount.
+     */
+    public static function compareMoney($a, $b): ?int
+    {
+        $x = self::decimalParts($a);
+        $y = self::decimalParts($b);
+        if ($x === null || $y === null) {
+            return null;
+        }
+
+        if (strlen($x[0]) !== strlen($y[0])) {
+            return strlen($x[0]) <=> strlen($y[0]);
+        }
+
+        $length = max(strlen($x[1]), strlen($y[1]));
+        return strcmp($x[0] . str_pad($x[1], $length, '0'), $y[0] . str_pad($y[1], $length, '0')) <=> 0;
+    }
+
+    /**
+     * An amount as v2 gives it, written one way: no leading zero, two decimals at least and no trailing zero past them, so
+     * "8.0", "8.00" and "8.000" are all "8.00", and "10.005" stays as it is; null where it is no such amount.
+     */
+    public static function normalizeMoney($value): ?string
+    {
+        $parts = self::decimalParts($value);
+        return $parts !== null ? $parts[0] . '.' . str_pad($parts[1], 2, '0') : null;
+    }
+
+    /** A decimal string's whole part without leading zeros, and its decimals without trailing ones; null for no such text. */
+    private static function decimalParts($value): ?array
+    {
+        if (!is_string($value) || preg_match('/\A(\d+)(?:\.(\d+))?\z/', trim($value), $match) !== 1) {
+            return null;
+        }
+
+        $whole = ltrim($match[1], '0');
+        return [$whole !== '' ? $whole : '0', rtrim($match[2] ?? '', '0')];
     }
 
     // ── Refunds ─────────────────────────────────────────────────────────

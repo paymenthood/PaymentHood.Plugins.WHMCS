@@ -435,6 +435,9 @@ namespace {
     /** @var array<string, int> How often each command was given, for a failure of one call. */
     $GLOBALS['paymenthoodTestApiCounts'] = [];
 
+    /** @var array<string, bool> Commands the stand-in API fails outright on, by name: an exception, as a database error. */
+    $GLOBALS['paymenthoodTestApiThrows'] = [];
+
     /** @var array[] Every command the stand-in API was given. */
     $GLOBALS['paymenthoodTestApiCalls'] = [];
 
@@ -460,6 +463,9 @@ namespace {
         $failure = $GLOBALS['paymenthoodTestApiFailures'][$command] ?? false;
         if ($failure === true || $failure === $count) {
             return ['result' => 'error', 'message' => "$command refused by the check"];
+        }
+        if (!empty($GLOBALS['paymenthoodTestApiThrows'][$command])) {
+            throw new \RuntimeException("$command failed outright in the check");
         }
 
         $tables = &\WHMCS\Database\Capsule::$tables;
@@ -573,8 +579,15 @@ namespace {
     /** @var array[] Every email sendAdminNotification() would have sent. */
     $GLOBALS['paymenthoodTestAdminNotifications'] = [];
 
+    /** @var bool Whether sendAdminNotification() fails, as WHMCS's may (its mail settings, the database). */
+    $GLOBALS['paymenthoodTestAdminNotificationFails'] = false;
+
     function sendAdminNotification($to, $subject, $messageBody, $deptid = 0, $appendAdminLink = true)
     {
+        if ($GLOBALS['paymenthoodTestAdminNotificationFails']) {
+            throw new \RuntimeException('sendAdminNotification failed in the check');
+        }
+
         $GLOBALS['paymenthoodTestAdminNotifications'][] = ['to' => $to, 'subject' => $subject, 'body' => $messageBody];
     }
 }

@@ -14,13 +14,16 @@ if (!defined('paymenthood_GATEWAY')) {
 
 if (!function_exists('paymenthoodInvoicePaymentState')) {
     /**
-     * The invoice's PaymentHood payment, as it bears on the client's other ways to pay (another gateway, credit): 'none'
-     * (no payment yet), 'open' (it may still be paid or settle) or 'ended'. An invoice whose payment ended is paid another
-     * way, so only an open one blocks them. Asked of PaymentHood once per request, as both hooks of the invoice page ask.
+     * An unpaid invoice's PaymentHood payment, as it bears on the client's other ways to pay (another gateway, credit):
+     * 'none' (no payment yet), or PaymentHoodInvoice::standing()'s 'open' (it may still be paid or settle, or could not be
+     * read: it may be on its way), 'held' (captured, not recorded, and held for the shop to check), 'closing' (its money
+     * went back, and its new order's invoice is not cancelled yet) or 'ended'. An invoice whose payment ended is paid
+     * another way; an open, held or closing one blocks the others. Asked of PaymentHood once per request, as both hooks of
+     * the invoice page ask.
      *
-     * A payment is open while it is created, pending or authorized, or captured and not recorded in WHMCS yet, and while
-     * it could not be read (it may be on its way); it ended when it failed, was canceled, expired or was refunded, or its
-     * capture is recorded on the invoice, as PaymentHoodInvoice::apply() takes it (isPaymentRecorded()).
+     * Read here alone, its events and the customer's return missed, a payment that shows what they would have applied (a
+     * hold not noted and told, a new order's invoice not cancelled) is applied as they would, under the invoice's lock
+     * (PaymentHoodInvoice::needsApplying()). The request keeps the standing it read.
      */
     function paymenthoodInvoicePaymentState(int $invoiceId): string
     {
@@ -55,10 +58,16 @@ if (!function_exists('paymenthoodInvoicePaymentState')) {
                 return $states[$invoiceId] = 'none';
             }
 
+            // An application that did not go through (an order WHMCS did not accept after the capture was recorded) is the
+            // cron's to finish: the page may not be seen again, and the invoice may have left the cron's unpaid scan.
             $payment = PaymentHoodV2::view($found['payment']);
-            $ended = in_array($payment['status'], ['failed', 'canceled', 'expired'], true) || $payment['state'] === 'Refunded'
-                || ($payment['status'] === 'captured' && PaymentHoodInvoice::isPaymentRecorded($invoiceId, $payment));
-            return $states[$invoiceId] = $ended ? 'ended' : 'open';
+            $standing = PaymentHoodInvoice::standing($invoiceId, $payment);
+            if (PaymentHoodInvoice::needsApplying($invoiceId, $payment)
+                && !PaymentHoodInvoice::apply($invoiceId, (string) $phAppId, $payment, PaymentHoodInvoice::SOURCE_CLIENT_AREA)['processed']) {
+                PaymentHoodHandler::retryLater($invoiceId, (string) $phAppId);
+            }
+
+            return $states[$invoiceId] = $standing;
         } catch (\Throwable $e) {
             return $states[$invoiceId] = 'open';
         }
@@ -66,10 +75,44 @@ if (!function_exists('paymenthoodInvoicePaymentState')) {
 }
 
 if (!function_exists('paymenthoodHasExistingInvoicePayment')) {
-    /** Whether the invoice's PaymentHood payment may still be paid or settle: credit and the other methods stay blocked. */
+    /**
+     * Whether the invoice's PaymentHood payment may still be paid or settle, is held for the shop to check, or is a new
+     * order's whose money went back and whose invoice is not cancelled yet: credit and the other methods stay blocked.
+     */
     function paymenthoodHasExistingInvoicePayment(int $invoiceId): bool
     {
-        return paymenthoodInvoicePaymentState($invoiceId) === 'open';
+        return in_array(paymenthoodInvoicePaymentState($invoiceId), ['open', 'held', 'closing'], true);
+    }
+}
+
+if (!function_exists('paymenthoodBlockMessages')) {
+    /**
+     * What the client is told where credit or another payment method is blocked, by the payment's standing
+     * (paymenthoodInvoicePaymentState()): of a payment in progress, one held for the shop to check, or one that did not go
+     * through, whose invoice is to be cancelled.
+     *
+     * @return array{credit: string, method: string}
+     */
+    function paymenthoodBlockMessages(string $state): array
+    {
+        if ($state === 'held') {
+            return [
+                'credit' => 'We received your PaymentHood payment for this invoice, and we are checking it. Credit cannot be applied meanwhile.',
+                'method' => 'We received your PaymentHood payment for this invoice, and we are checking it. You cannot switch payment methods meanwhile.',
+            ];
+        }
+
+        if ($state === 'closing') {
+            return [
+                'credit' => 'This invoice\'s PaymentHood payment did not go through, and the invoice is being closed. Credit cannot be applied to it.',
+                'method' => 'This invoice\'s PaymentHood payment did not go through, and the invoice is being closed. It cannot be paid another way.',
+            ];
+        }
+
+        return [
+            'credit' => 'A PaymentHood payment is in progress for this invoice. Credit cannot be applied while a payment is pending.',
+            'method' => 'A PaymentHood payment is already in progress for this invoice. You cannot switch payment methods until it completes or expires.',
+        ];
     }
 }
 
@@ -264,9 +307,6 @@ add_hook('ClientAreaHeadOutput', 1, function ($vars) {
             . '<script>window.PAYMENTHOOD_CONFIG=' . json_encode($jsConfigData) . ';</script>'
             . '<script src="' . htmlspecialchars($jsUrl) . '"></script>';
 
-        $blockCreditMsg  = 'A PaymentHood payment is in progress for this invoice. Credit cannot be applied while a payment is pending.';
-        $blockMethodMsg  = 'A PaymentHood payment is already in progress for this invoice. You cannot switch payment methods until it completes or expires.';
-
         // ── viewinvoice.php — hide other payment methods + block Apply Credit ──
         if (strpos($filename, 'viewinvoice.php') !== false) {
             try {
@@ -281,12 +321,14 @@ add_hook('ClientAreaHeadOutput', 1, function ($vars) {
                     // dropdown entirely with server-rendered CSS so the customer
                     // never sees Stripe / PayPal / etc. An unpaid invoice whose
                     // PaymentHood payment ended is paid another way: its other
-                    // ways to pay stay open.
+                    // ways to pay stay open. Only an unpaid invoice's payment is
+                    // asked of PaymentHood.
                     if ($invoice && strtolower((string) $invoice->paymentmethod) === $gateway
                         && !($invoice->status === 'Unpaid' && paymenthoodInvoicePaymentState($invoiceId) === 'ended')) {
+                        $messages = paymenthoodBlockMessages($invoice->status === 'Unpaid' ? paymenthoodInvoicePaymentState($invoiceId) : 'none');
                         $output .= PaymentHoodHandler::renderTemplate('invoice-hide-elements', [
-                            'blockCreditMsg' => $blockCreditMsg,
-                            'blockMethodMsg' => $blockMethodMsg,
+                            'blockCreditMsg' => $messages['credit'],
+                            'blockMethodMsg' => $messages['method'],
                             'isUnpaid'       => $invoice->status === 'Unpaid',
                         ]);
                     }
@@ -313,12 +355,15 @@ add_hook('ClientAreaHeadOutput', 1, function ($vars) {
                         ->value('id');
                 }
 
-                if ($sessionInvoiceId > 0 && paymenthoodHasExistingInvoicePayment($sessionInvoiceId)) {
+                // Only a payment in progress blocks the checkout: the fallback is the client's latest unpaid PaymentHood
+                // invoice, which may be an older one held for the shop to check, or closing, and is not this new order's.
+                if ($sessionInvoiceId > 0 && paymenthoodInvoicePaymentState($sessionInvoiceId) === 'open') {
+                    $messages = paymenthoodBlockMessages('open');
                     $output .= '<script>if(window.PAYMENTHOOD_CONFIG){'
                         . 'window.PAYMENTHOOD_CONFIG.blockCreditApplication=true;'
-                        . 'window.PAYMENTHOOD_CONFIG.blockCreditMessage=' . json_encode($blockCreditMsg) . ';'
+                        . 'window.PAYMENTHOOD_CONFIG.blockCreditMessage=' . json_encode($messages['credit']) . ';'
                         . 'window.PAYMENTHOOD_CONFIG.blockPaymentMethodSwitch=true;'
-                        . 'window.PAYMENTHOOD_CONFIG.blockPaymentMethodMsg=' . json_encode($blockMethodMsg) . ';'
+                        . 'window.PAYMENTHOOD_CONFIG.blockPaymentMethodMsg=' . json_encode($messages['method']) . ';'
                         . '}</script>';
                 }
             } catch (\Throwable $e) {

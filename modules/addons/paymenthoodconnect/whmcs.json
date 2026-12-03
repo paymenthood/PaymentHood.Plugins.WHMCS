@@ -2,7 +2,7 @@
   "schema": "1.0",
   "type": "whmcs-addons",
   "name": "paymenthoodconnect",
-  "version": "1.5.1",
+  "version": "1.5.2",
   "license": "proprietary",
   "category": "payments",
   "description": {

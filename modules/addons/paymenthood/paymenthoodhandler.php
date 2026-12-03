@@ -46,6 +46,12 @@ class PaymentHoodHandler
     /** Why a store connected before 1.5.0 takes no payment: its key is a version 1 token, which PaymentHood no longer takes. */
     const CONNECT_AGAIN = 'This WHMCS was connected to PaymentHood by a version of its module before 1.5.0, whose keys PaymentHood no longer takes: connect it again under Addons > PaymentHood Connection.';
 
+    /**
+     * The note of the order this module makes for an invoice paid without one (handleInvoice()), the invoice's id after
+     * it. Such an order is no checkout's: it never makes its invoice a new order's (PaymentHoodInvoice).
+     */
+    const OWN_ORDER_NOTE = 'Linked to existing invoice #';
+
     /** The client-area pages, in WHMCS's root folder, where a customer pays: an invoice, a checkout, Add Funds, an upgrade. */
     private const CUSTOMER_PAYMENT_PAGES = ['viewinvoice.php', 'cart.php', 'clientarea.php', 'upgrade.php'];
 
@@ -694,6 +700,36 @@ class PaymentHoodHandler
     }
 
     /**
+     * A payment of the invoice that WHMCS did not record as it is, and that the shop's admins are to check: captured, then
+     * refunded, disputed, held for review or on hold before WHMCS recorded it. They hear of it in the activity log and by
+     * email, as of a failed checkout (reportCheckoutFailure()); its caller tells them once per payment and what it shows,
+     * by the invoice's note, which it writes only once this went through (PaymentHoodInvoice::tellOnce()).
+     *
+     * @param string $what The invoice's note of it, which says what became of the invoice.
+     * @return bool Whether it went through; where it did not (logged), the caller tells them on a later read.
+     */
+    public static function reportPaymentToCheck(int $invoiceId, string $appId, string $paymentId, string $what): bool
+    {
+        // The period ends the number, as in a failed checkout's subject.
+        $subject = "A PaymentHood payment of Invoice ID: {$invoiceId} needs a check.";
+
+        try {
+            // The email first: one that did not go through leaves no activity line, and both go on a later read.
+            $link = self::consolePaymentUrl($appId, $paymentId);
+            sendAdminNotification('system', $subject,
+                '<p>' . htmlspecialchars($what) . '</p>'
+                . '<p>Check the payment in PaymentHood\'s console: <a href="' . htmlspecialchars($link) . '">' . htmlspecialchars($paymentId)
+                . '</a>.</p>');
+            logActivity($subject);
+            return true;
+        } catch (\Throwable $e) {
+            self::safeLogModuleCall('payment_check_report_failed', ['invoiceId' => $invoiceId, 'paymentId' => $paymentId],
+                ['error' => $e->getMessage()]);
+            return false;
+        }
+    }
+
+    /**
      * Safe wrapper for logging that works across WHMCS contexts
      * @param string $action Action being performed
      * @param array|string $request Request data or simple string data
@@ -1005,7 +1041,7 @@ class PaymentHoodHandler
                             'amount' => $params['amount'] ?? 0,
                             'invoiceid' => $invoiceId,
                             'date' => date('Y-m-d H:i:s'),
-                            'notes' => 'Linked to existing invoice #' . $invoiceId,
+                            'notes' => self::OWN_ORDER_NOTE . $invoiceId,
                         ]);
 
                         self::safeLogModuleCall('handler_invoice_order_created', [
@@ -1187,7 +1223,7 @@ class PaymentHoodHandler
 
             return $payment['isOpen']
                 ? self::openCheckoutV2($invoiceId, $appId, $key, $payment['paymentId'], $useSandbox)
-                : self::renderInvoiceUI((string) $invoiceId, $appId, $key, $useSandbox, self::paymentStatusV2($payment));
+                : self::renderInvoiceUI((string) $invoiceId, $appId, $key, $useSandbox, self::paymentStatusV2($payment, $invoiceId));
         }
 
         if (PaymentHoodV2::isAppInactive($reply)) {
@@ -1330,10 +1366,11 @@ class PaymentHoodHandler
     }
 
     /**
-     * checkInvoiceStatus()'s answer for a payment. An open one takes a new checkout session; one without its id, or in a
-     * status this plugin does not know, is not open.
+     * checkInvoiceStatus()'s answer for a payment of the invoice. An open one takes a new checkout session; one without its
+     * id, or in a status this plugin does not know, is not open. standing is PaymentHoodInvoice::standing()'s; isReversed
+     * a captured payment whose money went back (refunded in full, a dispute lost).
      */
-    private static function paymentStatusV2(array $payment): array
+    private static function paymentStatusV2(array $payment, int $invoiceId): array
     {
         return [
             'exists' => true,
@@ -1342,14 +1379,18 @@ class PaymentHoodHandler
             'amount' => $payment['amount'],
             'currency' => $payment['currency'],
             'isOpen' => $payment['actionable'] && $payment['isOpen'],
+            'isReversed' => !empty($payment['isReversed']),
+            'isLostToDispute' => !empty($payment['isReversed']) && ($payment['dispute'] ?? null) === 'lost',
+            'standing' => PaymentHoodInvoice::standing($invoiceId, $payment),
         ];
     }
 
     /**
      * The invoice page's PaymentHood part where no checkout is opened now: the Pay button for an invoice with no payment,
      * or with one nobody paid yet (pressing it opens a new checkout session of that payment, startCheckoutV2(), and
-     * showing the page makes none); the end of paying online where its payment failed; and for any other payment (paid,
-     * on its way, held) that it is not paid here again.
+     * showing the page makes none); the end of paying online where its payment failed, or its money went back; that the
+     * payment is with the shop to check where it is captured, not recorded and held (PaymentHoodInvoice::standing()); and
+     * for any other payment (paid, on its way) that it is not paid here again.
      *
      * @param array|null $paymentStatus checkInvoiceStatus()'s answer when the caller has it already; asked for otherwise.
      */
@@ -1369,11 +1410,16 @@ class PaymentHoodHandler
         $paymentStatus = $paymentStatus ?? self::checkInvoiceStatus((string) $invoiceId, (string) $appId, (string) $key);
         $exists = ($paymentStatus['exists'] ?? false) === true;
 
-        // PaymentHood takes one payment per invoice, and this one's failed or expired: the invoice can't be paid
-        // online any more, so the customer is told to order again and the shop's admins hear of it.
-        if ($exists && ($paymentStatus['status'] ?? '') === 'Failed') {
-            self::reportCheckoutFailure((int) $invoiceId, "This invoice's PaymentHood payment "
-                . ($paymentStatus['paymentId'] ?? '') . ' ended as Failed, and PaymentHood takes one payment per invoice.');
+        // PaymentHood takes one payment per invoice, and this one's failed or expired, or its money went back (refunded in
+        // full, a dispute lost): the invoice can't be paid online any more, so the customer is told to pay another way and
+        // the shop's admins hear of it.
+        // A dispute lost has its own notice (PaymentHoodInvoice::tellOnce()): the admins hear of it once.
+        $isReversed = !empty($paymentStatus['isReversed']);
+        if ($exists && (($paymentStatus['status'] ?? '') === 'Failed' || $isReversed)) {
+            if (empty($paymentStatus['isLostToDispute'])) {
+                self::reportCheckoutFailure((int) $invoiceId, "This invoice's PaymentHood payment " . ($paymentStatus['paymentId'] ?? '')
+                    . ($isReversed ? ' did not go through (its money went back)' : ' ended as Failed') . ', and PaymentHood takes one payment per invoice.');
+            }
 
             return $sandboxNotice . self::renderTemplate('invoice-payment-ended');
         }
@@ -1383,7 +1429,14 @@ class PaymentHoodHandler
         ], [
             'paymentExists' => $exists,
             'isOpen' => !empty($paymentStatus['isOpen']),
+            'standing' => $paymentStatus['standing'] ?? null,
         ]);
+
+        // Captured, and held back from the invoice for the shop to check (refunded in part, disputed, held for review): the
+        // customer is told so, and pays it no other way meanwhile (the payment profiles hook hides the others).
+        if ($exists && ($paymentStatus['standing'] ?? '') === 'held') {
+            return $sandboxNotice . self::renderTemplate('invoice-payment-held');
+        }
 
         if ($exists && empty($paymentStatus['isOpen'])) {
             return $sandboxNotice . self::renderTemplate('invoice-missing-redirect');
@@ -1421,10 +1474,12 @@ class PaymentHoodHandler
         }
 
         try {
+            self::retryRenewals();
+
             // Get RENEWAL invoices ONLY for recurring/subscription products that use paymentHood
             // Initial purchases are paid manually via hosted payment page
             // Auto-payment is only for renewals (when duedate = nextduedate)
-            $invoices = Capsule::table('tblinvoices as i')
+            $invoices = self::$dueRenewals !== null ? call_user_func(self::$dueRenewals) : Capsule::table('tblinvoices as i')
                 ->join('tblinvoiceitems as ii', 'ii.invoiceid', '=', 'i.id')
                 ->join('tblhosting as h', 'ii.relid', '=', 'h.id')
                 ->where('i.status', 'Unpaid')
@@ -1460,17 +1515,7 @@ class PaymentHoodHandler
                         ["ClientID: $clientId, InvoiceID: $invoiceId, Amount: {$invoice->total}"],
                         []
                     );
-                    $result = self::createAutoPayment($clientId, $invoiceId);
-                    self::safeLogModuleCall('processUnpaidInvoices-createAutoPayment', 'result', $result);
-
-                    // Handle result based on status
-                    if ($result['status'] === 'success') {
-                        // Payment created successfully, continue to next invoice
-                        continue;
-                    } elseif ($result['status'] === 'paid') {
-                        self::settlePaidRenewal((int) $invoiceId, $result);
-                    }
-
+                    self::renewInvoice((string) $clientId, (string) $invoiceId);
                 } catch (\Exception $ex) {
                     // Positional, not named, arguments: PHP 7.4 has none. A PDO error's code is a string, which \Exception refuses.
                     throw new \Exception(
@@ -1490,20 +1535,173 @@ class PaymentHoodHandler
     }
 
     /**
-     * A renewal the pre-check found paid already, recorded as its event records it (PaymentHoodInvoice::apply()): under
-     * the invoice's lock, its payment's id the transaction, its captured amount and its fee.
+     * How long after its last change a renewal's payment that is not paid is applied by the cron: while its events could
+     * still be on their way (PaymentHood retries a live app's event for 10 days), and a day more.
+     */
+    const RENEWAL_APPLY_SECONDS = 950400;
+
+    /**
+     * The gateway setting of the payments whose application did not go through, by the cron or the client area: invoice id
+     * => appId, since, and expired where it was left to an admin (retryRenewals()).
+     */
+    const RENEWAL_RETRY_SETTING = 'renewalRetries';
+
+    /**
+     * @var callable|null Replaces the cron's query of the renewals due in the plain-PHP checks, whose stand-in database has
+     *                    no join: function (): iterable of rows (invoiceId, userid, total, duedate, billingcycle, nextduedate).
+     */
+    public static $dueRenewals = null;
+
+    /** How long the cron applies such a renewal again: as long as PaymentHood sends a live app's event. */
+    const RENEWAL_RETRY_SECONDS = 864000;
+
+    /**
+     * One renewal invoice of the cron: charged where it has no payment yet (createAutoPayment()), and the payment its
+     * pre-check read applied as its event applies it (settlePaidRenewal()), so a renewal whose events were all missed is
+     * recorded, failed or held for the shop's check all the same. A paid one is applied whatever its age; any other only
+     * while its events could still be on their way (RENEWAL_APPLY_SECONDS): the cron takes every unpaid renewal of any
+     * age, and its first run after an update would otherwise work off their old payments at once, mailing their customers
+     * and the admins.
+     */
+    private static function renewInvoice(string $clientId, string $invoiceId): array
+    {
+        $result = self::createAutoPayment($clientId, $invoiceId);
+        // The payment read is logged by its id and state, as the module log keeps no payment whole.
+        self::safeLogModuleCall('processUnpaidInvoices-createAutoPayment', 'result', array_diff_key($result, ['payment' => true])
+            + (isset($result['payment']['state']) ? ['paymentState' => $result['payment']['state']] : []));
+
+        // One whose application was left to an admin (retryRenewals()) is never applied by the cron again.
+        $payment = $result['payment'] ?? null;
+        if (is_array($payment) && (($payment['state'] ?? '') === 'Captured' || self::isRecentlyChanged($payment))
+            && empty(self::renewalRetries()[(string) (int) $invoiceId]['expired'])) {
+            self::settlePaidRenewal((int) $invoiceId, $result);
+        }
+
+        return $result;
+    }
+
+    /** Whether a payment changed within RENEWAL_APPLY_SECONDS, by its updateTime; one that tells none did not. */
+    private static function isRecentlyChanged(array $payment): bool
+    {
+        $changed = PaymentHoodV2::utcTime($payment['raw']['updateTime'] ?? null);
+        return $changed !== null && time() - $changed <= self::RENEWAL_APPLY_SECONDS;
+    }
+
+    /**
+     * A renewal's payment the pre-check read, applied as its event applies it (PaymentHoodInvoice::apply(), which reads it
+     * again under the invoice's lock): a paid one recorded (its payment's id the transaction, its captured amount and its
+     * fee), a failed one or one whose money went back noted and its customer mailed once, one held for the shop's check
+     * noted and its admins told once. One whose application did not go through is applied again at the cron's next runs
+     * (rememberRenewal()).
      */
     private static function settlePaidRenewal(int $invoiceId, array $result): void
     {
         $payment = $result['payment'] ?? null;
+        $appId = (string) ($result['appId'] ?? '');
         $settled = is_array($payment)
-            ? PaymentHoodInvoice::apply($invoiceId, (string) ($result['appId'] ?? ''), $payment, PaymentHoodInvoice::SOURCE_CRON)
+            ? PaymentHoodInvoice::apply($invoiceId, $appId, $payment, PaymentHoodInvoice::SOURCE_CRON)
             : ['processed' => false, 'outcome' => PaymentHoodInvoice::OUTCOME_PENDING];
 
-        self::safeLogModuleCall('processUnpaidInvoices - paid renewal settled', [
+        self::safeLogModuleCall('processUnpaidInvoices - renewal payment applied', [
             'invoiceId' => $invoiceId,
             'transactionId' => $result['paymentId'] ?? null,
+            'paymentState' => $payment['state'] ?? null,
         ], $settled);
+        self::rememberRenewal($invoiceId, $appId, !$settled['processed']);
+    }
+
+    /**
+     * A payment the client area applied whose application did not go through (its order not accepted, say), left to the
+     * cron's next runs as a renewal's is (rememberRenewal()): the client area may not be seen again, and the invoice may
+     * have left the cron's unpaid scan.
+     */
+    public static function retryLater(int $invoiceId, string $appId): void
+    {
+        self::rememberRenewal($invoiceId, $appId, true);
+    }
+
+    /**
+     * Keeps a payment whose application did not go through for the cron's next runs (retryRenewals()), or lets it go once
+     * it did. One that is still unpaid is found by the cron's scan again; one that left it (its capture recorded, and an
+     * order WHMCS did not accept) would never be. One left to an admin stays so: it is never tried again, nor for a fresh
+     * period.
+     */
+    private static function rememberRenewal(int $invoiceId, string $appId, bool $isPending): void
+    {
+        $retries = self::renewalRetries();
+        $key = (string) $invoiceId;
+        if ($isPending === isset($retries[$key]) || !empty($retries[$key]['expired'])) {
+            return;
+        }
+
+        if ($isPending) {
+            $retries[$key] = ['appId' => $appId, 'since' => time()];
+        } else {
+            unset($retries[$key]);
+        }
+
+        self::saveGatewaySetting(self::RENEWAL_RETRY_SETTING, (string) json_encode((object) $retries));
+    }
+
+    /** Marks a payment's retry left to an admin (retryRenewals()), the setting read again so this run's other changes stay. */
+    private static function expireRenewal(int $invoiceId): void
+    {
+        $retries = self::renewalRetries();
+        $key = (string) $invoiceId;
+        if (isset($retries[$key]) && empty($retries[$key]['expired'])) {
+            $retries[$key]['expired'] = time();
+            self::saveGatewaySetting(self::RENEWAL_RETRY_SETTING, (string) json_encode((object) $retries));
+        }
+    }
+
+    /** @return array<string, array{appId: string, since: int, expired?: int}> */
+    private static function renewalRetries(): array
+    {
+        $retries = json_decode((string) self::getGatewaySetting(self::RENEWAL_RETRY_SETTING), true);
+        return is_array($retries) ? $retries : [];
+    }
+
+    /**
+     * The payments whose application did not go through, applied again, the invoice's payment read by its reference in the
+     * app it was applied in, whatever the invoice's status now (an application is the same however often it runs), and let
+     * go once it went through. Its deadline is checked first: one that did not go through for RENEWAL_RETRY_SECONDS is left
+     * to an admin, logged once, and marked so: neither this worker nor the cron's scan applies that invoice again, in this
+     * run or a later one (renewInvoice()). One of the other mode's app (the shop switched since) is not applied, as a
+     * sandbox payment never settles a live store's invoice; it waits, or meets its deadline.
+     */
+    private static function retryRenewals(): void
+    {
+        $retries = self::renewalRetries();
+        if ($retries === []) {
+            return;
+        }
+
+        $currentAppId = trim((string) (self::getGatewayCredentials()['appId'] ?? ''));
+        foreach ($retries as $key => $retry) {
+            $invoiceId = (int) $key;
+            $appId = is_string($retry['appId'] ?? null) ? $retry['appId'] : '';
+            if (!empty($retry['expired'])) {
+                continue;
+            }
+
+            if (time() - (int) ($retry['since'] ?? 0) > self::RENEWAL_RETRY_SECONDS) {
+                self::safeLogModuleCall('processUnpaidInvoices - renewal not settled', ['invoiceId' => $invoiceId, 'appId' => $appId], [
+                    '_note' => "ATTENTION: PaymentHood's payment of invoice #$invoiceId was applied, and a step of it (an order WHMCS did not accept, say) did not go through for 10 days: finish it by hand. The cron applies the invoice no more.",
+                ]);
+                self::expireRenewal($invoiceId);
+                continue;
+            }
+
+            if ($appId === '' || $appId !== $currentAppId) {
+                continue;
+            }
+
+            $found = PaymentHoodV2::findPayment($appId, PaymentHoodV2::appKey($appId), (string) $invoiceId);
+            if ($found['payment'] !== null) {
+                $applied = PaymentHoodInvoice::apply($invoiceId, $appId, PaymentHoodV2::view($found['payment']), PaymentHoodInvoice::SOURCE_CRON);
+                self::rememberRenewal($invoiceId, $appId, !$applied['processed']);
+            }
+        }
     }
 
     private static function createAutoPayment(string $clientId, string $invoiceId)
@@ -1616,9 +1814,10 @@ class PaymentHoodHandler
     }
 
     /**
-     * What the renewal does with the payment its invoice has already: one paid is recorded by the cron (settled as its
-     * event would settle it), one ended or a checkout's that nobody paid is not charged again, one on its way waits for
-     * its event.
+     * What the renewal does with the payment its invoice has already: one ended, or a checkout's that nobody paid, is not
+     * charged again, and one on its way waits. The cron applies each as its event would (its 'payment', which
+     * renewInvoice() applies): one paid is recorded, one failed or whose money went back noted, one held told to the
+     * shop's admins, as its events may all have been missed.
      */
     private static function renewalOfPaymentV2(string $appId, int $invoiceId, array $found): array
     {
@@ -1633,15 +1832,16 @@ class PaymentHoodHandler
             return ['status' => 'error', 'rawdata' => "Auto-payment skipped: invoice #{$invoiceId}'s payment is in a state this plugin does not act on."];
         }
 
+        $read = ['paymentId' => $payment['paymentId'], 'appId' => $appId, 'payment' => $payment];
         if ($payment['state'] === 'Captured') {
-            return ['status' => 'paid', 'paymentId' => $payment['paymentId'], 'appId' => $appId, 'payment' => $payment];
+            return ['status' => 'paid'] + $read;
         }
 
         if ($payment['state'] === 'Failed' || $payment['state'] === 'Refunded') {
             return [
                 'status' => 'error',
                 'rawdata' => "Auto-payment skipped: invoice #{$invoiceId}'s payment is {$payment['stateLabel']}, and PaymentHood takes one payment per invoice.",
-            ];
+            ] + $read;
         }
 
         // A payment made for the customer's checkout, which nobody paid: the customer pays it, or it expires.
@@ -1649,11 +1849,11 @@ class PaymentHoodHandler
             return [
                 'status' => 'error',
                 'rawdata' => "Auto-payment skipped: invoice #{$invoiceId} has an unpaid checkout payment in PaymentHood. The customer must complete payment manually or the payment must expire.",
-            ];
+            ] + $read;
         }
 
-        // On its way at its provider, or held: its event is still to come.
-        return ['status' => 'success', 'paymentId' => $payment['paymentId']];
+        // On its way at its provider, or held: not charged again.
+        return ['status' => 'success'] + $read;
     }
 
     /**
@@ -1682,7 +1882,7 @@ class PaymentHoodHandler
 
         $found = PaymentHoodV2::findPayment($appId, $key, $invoiceId);
         return $found['payment'] !== null
-            ? self::paymentStatusV2(PaymentHoodV2::view($found['payment']))
+            ? self::paymentStatusV2(PaymentHoodV2::view($found['payment']), (int) $invoiceId)
             : ['exists' => false];
     }
 

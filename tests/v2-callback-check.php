@@ -276,8 +276,49 @@ $state = function (array $payment): array {
 };
 expectSame('captured and ready to fulfil: Captured, recorded', ['Captured', 'Captured', false, false],
     $state(v2Payment('P', '42', 'captured', ['readyForFulfillment' => true])));
-expectSame('captured with a refunded amount: Refunded', ['Refunded', 'Refunded', false, false],
-    $state(v2Payment('P', '42', 'captured', ['refundedAmount' => ['value' => '10.00', 'currency' => 'USD']])));
+expectSame('captured with a refunded amount, of a capture that tells no amount: Refunded, a refund to check, never taken against the amount asked for',
+    ['Refunded', 'Refund to check', false, false], $state(v2Payment('P', '42', 'captured', ['refundedAmount' => ['value' => '10.00', 'currency' => 'USD']])));
+expectSame('and so not in full: its money is not taken as gone back', [false, false],
+    (function (array $view): array {
+        return [$view['isRefundedInFull'], $view['isReversed']];
+    })(PaymentHoodV2::view(v2Payment('P', '42', 'captured', ['refundedAmount' => ['value' => '10.00', 'currency' => 'USD']]))));
+$refund = function (array $more): array {
+    $view = PaymentHoodV2::view(v2Payment('P', '42', 'captured', array_merge(['capturedAmount' => ['value' => '10.00', 'currency' => 'USD'],
+        'refundedAmount' => ['value' => '10.00', 'currency' => 'USD']], $more)));
+    return [$view['state'], $view['stateLabel'], $view['isRefundedInFull'] ?? null, $view['isReversed'] ?? null];
+};
+expectSame('refunded what was captured, in its currency, nothing on its way: Refunded in full, its money gone back', ['Refunded', 'Refunded', true, true],
+    $refund([]));
+expectSame('refunded less: Refunded in part, its money not all gone back', ['Refunded', 'Refunded in part', false, false],
+    $refund(['refundedAmount' => ['value' => '4.00', 'currency' => 'USD']]));
+expectSame('nor in full while a refund is on its way, its outcome is unknown, or it is in another currency than the capture', [false, false, false],
+    [$refund(['pendingOperation' => 'refund'])[2], $refund(['lastOperationResult' => 'unknown'])[2],
+        $refund(['refundedAmount' => ['value' => '10.00', 'currency' => 'EUR']])[2]]);
+expectSame('each named by its amounts: the whole on its way, or of an outcome unknown, is no refund in part; another currency is to check',
+    ['Refund on its way', 'Refund outcome unknown', 'Refunded in part', 'Refund to check'],
+    [$refund(['pendingOperation' => 'refund'])[1], $refund(['lastOperationResult' => 'unknown'])[1],
+        $refund(['refundedAmount' => ['value' => '4.00', 'currency' => 'USD'], 'lastOperationResult' => 'unknown'])[1],
+        $refund(['refundedAmount' => ['value' => '10.00', 'currency' => 'EUR']])[1]]);
+$kwd = function (string $refunded) use ($refund): array {
+    return $refund(['capturedAmount' => ['value' => '10.004', 'currency' => 'KWD'], 'refundedAmount' => ['value' => $refunded, 'currency' => 'KWD']]);
+};
+expectSame('compared to their last decimal (a currency of three): 10.001 of 10.004 is a refund in part, though both are 10.00 in two, and 10.004 or 10.0040 in full',
+    [[false, 'Refunded in part'], [true, 'Refunded'], [true, 'Refunded']],
+    [[$kwd('10.001')[2], $kwd('10.001')[1]], [$kwd('10.004')[2], $kwd('10.004')[1]], [$kwd('10.0040')[2], $kwd('10.0040')[1]]]);
+expectSame('a refund of a capture of 0.00 is never in full: its money is not taken as gone back', [false, false, 'Refund to check'],
+    [$refund(['capturedAmount' => ['value' => '0.00', 'currency' => 'USD'], 'refundedAmount' => ['value' => '5.00', 'currency' => 'USD']])[2],
+        $refund(['capturedAmount' => ['value' => '0.00', 'currency' => 'USD'], 'refundedAmount' => ['value' => '5.00', 'currency' => 'USD']])[3],
+        $refund(['capturedAmount' => ['value' => '0.00', 'currency' => 'USD'], 'refundedAmount' => ['value' => '5.00', 'currency' => 'USD']])[1]]);
+expectSame('amounts written one way: 8.0, 8 and 8.000 are 8.00, 10.005 stays, 010.50 is 10.50; no amount is null',
+    ['8.00', '8.00', '8.00', '10.005', '10.50', null], [PaymentHoodV2::normalizeMoney('8.0'), PaymentHoodV2::normalizeMoney('8'),
+        PaymentHoodV2::normalizeMoney('8.000'), PaymentHoodV2::normalizeMoney('10.005'), PaymentHoodV2::normalizeMoney('010.50'),
+        PaymentHoodV2::normalizeMoney('ten')]);
+expectSame('amounts compared as text, never as floats', [-1, 0, 1, 1, null, null],
+    [PaymentHoodV2::compareMoney('9.99', '10.00'), PaymentHoodV2::compareMoney('010.50', '10.5'), PaymentHoodV2::compareMoney('100', '99.999'),
+        PaymentHoodV2::compareMoney('0.001', '0'), PaymentHoodV2::compareMoney('ten', '10'), PaymentHoodV2::compareMoney(10.0, '10')]);
+$lost = PaymentHoodV2::view(v2Payment('P', '42', 'captured', ['dispute' => ['status' => 'lost']]));
+expectSame('a dispute lost: Disputed, its money gone back, not refunded', ['Disputed', false, true],
+    [$lost['state'], $lost['isRefundedInFull'] ?? null, $lost['isReversed'] ?? null]);
 expectSame('captured and held for review: nothing changes yet', ['Held for review', 'Held for review', false, false],
     $state(v2Payment('P', '42', 'captured', ['review' => ['status' => 'held', 'reasons' => ['velocity']]])));
 expectSame('captured with an open dispute, not ready: nothing changes', ['Disputed', 'Disputed', false, false],

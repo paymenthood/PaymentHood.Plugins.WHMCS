@@ -78,11 +78,13 @@ Capsule::$tables['tblclients'][5] = (object) ['id' => 5, 'currency' => 1];
 Capsule::$tables['tblcurrencies'][1] = (object) ['id' => 1, 'code' => 'USD', 'default' => 1];
 $GLOBALS['paymenthoodTestLocalApi'] = 'paymenthoodFakeApi';
 
-// PaymentHood: the payments it holds, by the invoice they are of (their reference), and by their id.
+// PaymentHood: the payments it holds, by the invoice they are of (their reference), and by their id. Down, or where
+// $answersLeft is a number, down after that many answers.
 $payments = [];
 $down = false;
-PaymentHoodV2::$transport = function (string $method, string $url, array $headers, ?string $body, int $timeout) use (&$payments, &$down) {
-    if ($down) {
+$answersLeft = null;
+PaymentHoodV2::$transport = function (string $method, string $url, array $headers, ?string $body, int $timeout) use (&$payments, &$down, &$answersLeft) {
+    if ($down || ($answersLeft !== null && $answersLeft-- <= 0)) {
         return ['status' => 0, 'body' => '', 'error' => 'Connection timed out after 30001 milliseconds'];
     }
     if (preg_match('~/payments\?referenceId=([0-9]+)~', $url, $match) === 1) {
@@ -129,6 +131,15 @@ expectSame('an event not applied now is answered 503, as JSON', [503, '{"status"
     [$answer['status'], $answer['body'], $answer['headers']]);
 expectSame('and once applied, 200', [200, 'Paid'], [$event('P46')['status'], status(46)]);
 
+// Read for the event, then not again under the invoice's lock.
+invoice(51);
+$payments['51'] = captured('51');
+$answersLeft = 1;
+$answer = $event('P51');
+$answersLeft = null;
+expectSame('an event whose payment could not be read again under the invoice\'s lock is answered 503, and changes nothing', [503, 'Unpaid'],
+    [$answer['status'], status(51)]);
+
 echo "-- the customer's return\n";
 
 $location = function (array $answer): string {
@@ -157,6 +168,12 @@ $down = true;
 expectSame('one whose payment PaymentHood did not answer goes to its invoice, pending, never a 5xx a proxy would replace',
     'https://shop.example.com/viewinvoice.php?id=48&paymentpending=true', $location(PaymentHoodCallback::browserReturn('48')));
 $down = false;
+invoice(52);
+$payments['52'] = captured('52');
+$answersLeft = 1;
+expectSame('so does one whose payment was found, but could not be read again under the invoice\'s lock, which changes nothing',
+    ['https://shop.example.com/viewinvoice.php?id=52&paymentpending=true', 'Unpaid'], [$location(PaymentHoodCallback::browserReturn('52')), status(52)]);
+$answersLeft = null;
 expectSame('an invoice\'s number alone is taken', ['HTTP 400', 'HTTP 400', 'HTTP 400'],
     [$location(PaymentHoodCallback::browserReturn('100/../57')), $location(PaymentHoodCallback::browserReturn(null)),
         $location(PaymentHoodCallback::browserReturn(['50']))]);

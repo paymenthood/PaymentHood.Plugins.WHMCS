@@ -1,0 +1,1 @@
+<div class="alert alert-info" data-testid="paymenthood-payment-held">We received your payment for this invoice, and we are checking it. Please do not pay this invoice again: we will update it once the check is done, or contact you.</div>

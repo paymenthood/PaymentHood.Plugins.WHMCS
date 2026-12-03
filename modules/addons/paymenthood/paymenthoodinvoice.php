@@ -11,9 +11,15 @@ if (!defined("WHMCS")) {
  * orders accepted once it is paid; Refunded: the invoice refunded; Failed: a new order's invoice and orders cancelled, a
  * renewal's invoice left unpaid. Any other state changes nothing.
  *
- * All of it runs under the invoice's lock: the invoice, its binding to a payment (its custom fields) and its notes are
- * read and written inside it. Every answer of WHMCS is checked: a step that did not go through leaves the payment not
- * processed, and its event is sent again.
+ * A payment's first read may show several steps at once, as a store reads a payment when told it changed, and may never
+ * see the state between: an unpaid invoice's payment captured, and refunded, disputed or held before WHMCS recorded it, is
+ * never recorded (applyUnrecorded()). One whose money went back goes as a failed payment where its invoice may be
+ * cancelled, or is a renewal's; any other is the shop's to check, and its admins are told (tellOnce()). The invoice's notes
+ * name it plainly, as a client reads them on the invoice and its PDF.
+ *
+ * All of it runs under the invoice's lock, on the payment as it is then: it is read again by its id inside the lock, and
+ * the invoice, its binding to a payment (its custom fields) and its notes are read and written inside it. Every answer of
+ * WHMCS is checked: a step that did not go through leaves the payment not processed, and its event is sent again.
  *
  * An invoice is bound to the PaymentHood app it records (paymenthood_app_id), which a payment's start writes (bindApp()):
  * another app's payment changes nothing of it. A refund changes an invoice only where WHMCS recorded the capture of the
@@ -22,10 +28,14 @@ if (!defined("WHMCS")) {
  */
 final class PaymentHoodInvoice
 {
-    /** Where a payment's state comes from, as the module log names it. */
+    /**
+     * Where a payment's state comes from, as the module log names it. The client area applies a payment only where its
+     * events and the customer's return were missed (needsApplying()).
+     */
     const SOURCE_RETURN = 'browser return (GET)';
     const SOURCE_EVENT = 'event (POST)';
     const SOURCE_CRON = 'renewal cron';
+    const SOURCE_CLIENT_AREA = 'client area';
 
     /** The page the customer's return shows: viewinvoice.php's flag. */
     const OUTCOME_PAID = 'paymentsuccess';
@@ -33,8 +43,15 @@ final class PaymentHoodInvoice
     const OUTCOME_FAILED = 'paymentfailed';
     const OUTCOME_PENDING = 'paymentpending';
 
-    /** The invoice's note of its refund, written once. */
+    /** The invoice's note of its refund in full, and of one in part, each written once. */
     private const REFUND_NOTE = 'Payment refunded via PaymentHood';
+    private const PART_REFUND_NOTE = 'Payment refunded in part via PaymentHood';
+
+    /** WHMCS's statuses of an invoice still to be paid, where a payment held for the shop to check is noted and told. */
+    private const UNPAID_STATUSES = ['Unpaid', 'Payment Pending', 'Collections'];
+
+    /** What a held payment's note says of the invoice: plain, as a client reads the notes on the invoice and its PDF. */
+    private const HELD_OUTCOME = 'It is being checked: this invoice is not marked paid until then.';
 
     /**
      * How long a refund started from WHMCS is left to WHMCS, which books it from the gateway's answer: the answer comes
@@ -49,9 +66,9 @@ final class PaymentHoodInvoice
     private const CLAIM_SECONDS = 120;
 
     /**
-     * Applies a payment's state to its invoice.
+     * Applies a payment's state to its invoice: the payment as it is when the invoice's lock is taken, read again by its id.
      *
-     * @param array $payment PaymentHoodV2::view()
+     * @param array $payment PaymentHoodV2::view(), the read of the payment's path; its id names the payment to read again.
      * @param string $source One of the SOURCE_ constants.
      * @return array{processed: bool, outcome: string} processed is false where a step did not go through (the invoice's
      *     lock, an answer of WHMCS, the database) and a later try may; outcome is the page the customer's return shows.
@@ -327,16 +344,7 @@ final class PaymentHoodInvoice
     {
         $paymentId = (string) $payment['paymentId'];
         if ($paymentId === '' || empty($payment['actionable'])) {
-            PaymentHoodHandler::safeLogModuleCall('callback_payment_not_acted_on', [
-                'invoiceId' => $invoiceId,
-                'source' => $source,
-            ], [
-                'paymentId' => $paymentId !== '' ? $paymentId : null,
-                'status' => $payment['status'] ?? null,
-                '_result' => 'A payment without its id, or in a status this plugin does not know, changes nothing.',
-            ]);
-
-            return self::result(true, self::OUTCOME_PENDING);
+            return self::notActedOn($invoiceId, $payment, $source);
         }
 
         // Another request works on the invoice (the event and the customer's return usually come together), or the lock
@@ -350,10 +358,68 @@ final class PaymentHoodInvoice
         }
 
         try {
-            return self::applyLocked($invoiceId, $appId, $payment, $source);
+            // The payment as it is now. A read taken before the lock (the event's, the customer's return's, the cron's) may
+            // be older than the payment: taken before its refund, and applied after waiting for the lock while another
+            // request applied that refund, a "ready" read would record a payment refunded since.
+            $now = self::readAgain($invoiceId, $appId, $paymentId, $source);
+            return $now !== null ? self::applyLocked($invoiceId, $appId, $now, $source) : self::result(false, self::OUTCOME_PENDING);
         } finally {
             PaymentHoodHandler::releaseInvoiceLock($invoiceId);
         }
+    }
+
+    /** A payment without its id, or in a status this plugin does not know: it changes nothing, and is processed. */
+    private static function notActedOn(int $invoiceId, array $payment, string $source): array
+    {
+        $paymentId = (string) ($payment['paymentId'] ?? '');
+        PaymentHoodHandler::safeLogModuleCall('callback_payment_not_acted_on', [
+            'invoiceId' => $invoiceId,
+            'source' => $source,
+        ], [
+            'paymentId' => $paymentId !== '' ? $paymentId : null,
+            'status' => $payment['status'] ?? null,
+            '_result' => 'A payment without its id, or in a status this plugin does not know, changes nothing.',
+        ]);
+
+        return self::result(true, self::OUTCOME_PENDING);
+    }
+
+    /**
+     * The payment read again by its id, with its app's key, under the invoice's lock, and taken as a first read is
+     * (PaymentHoodV2::takeEvent(), PaymentHoodV2::findPayment()): the payment of that id, in a status this plugin acts on,
+     * of this invoice's reference. Its read is given LOCKED_READ_TIMEOUT. Null where it was not so (logged): no current key
+     * of its app, no answer in time, a refusal, an answer that is no payment, another payment's or another invoice's, or a
+     * status this plugin does not know. The payment is then not processed, and a later callback applies it.
+     */
+    private static function readAgain(int $invoiceId, string $appId, string $paymentId, string $source): ?array
+    {
+        $key = PaymentHoodV2::appKey($appId);
+        $reply = PaymentHoodV2::isKey($key)
+            ? PaymentHoodV2::call('GET', $appId, $key, ['payments', $paymentId], [], null, PaymentHoodV2::LOCKED_READ_TIMEOUT)
+            : null;
+        $json = $reply !== null && $reply['status'] === 200 && is_array($reply['json']) ? $reply['json'] : null;
+        $payment = $json !== null ? PaymentHoodV2::view($json) : null;
+        if ($payment !== null && $payment['paymentId'] === $paymentId && $payment['actionable']
+            && ($json['referenceId'] ?? null) === (string) $invoiceId) {
+            return $payment;
+        }
+
+        PaymentHoodHandler::safeLogModuleCall('callback_payment_not_read_again', [
+            'invoiceId' => $invoiceId,
+            'source' => $source,
+        ], [
+            'paymentId' => $paymentId,
+            'appId' => $appId,
+            'httpCode' => $reply['status'] ?? null,
+            'answeredPaymentId' => $payment['paymentId'] ?? null,
+            'answeredReferenceId' => $json['referenceId'] ?? null,
+            'answeredStatus' => $payment['status'] ?? null,
+            '_result' => $reply === null
+                ? 'The store holds no current key of the payment\'s app: the invoice is not changed.'
+                : 'The payment was not read again as it was first read under the invoice\'s lock: the invoice is not changed now, and a later callback applies it.',
+        ]);
+
+        return null;
     }
 
     private static function applyLocked(int $invoiceId, string $appId, array $payment, string $source): array
@@ -383,18 +449,6 @@ final class PaymentHoodInvoice
             return self::result(true, self::OUTCOME_PENDING);
         }
 
-        // A refund changes an invoice only where WHMCS recorded the refunded payment's capture: never one paid otherwise.
-        if ($state === 'Refunded' && !self::isCaptureRecorded($invoiceId, $paymentId)) {
-            PaymentHoodHandler::safeLogModuleCall('callback_refund_without_capture', [
-                'invoiceId' => $invoiceId,
-                'paymentId' => $paymentId,
-            ], [
-                '_result' => 'WHMCS recorded no capture of this payment on the invoice: its refund changes nothing of it.',
-            ]);
-
-            return self::result(true, self::OUTCOME_PENDING);
-        }
-
         // A number is a payment version 1 recorded: the invoice's payment is then the one of its reference, whatever its id.
         $recordedPaymentId = self::customField($invoiceId, 'paymenthood_payment_id');
         $isRecordedPayment = $recordedPaymentId === '' || $recordedPaymentId === $paymentId || ctype_digit($recordedPaymentId);
@@ -410,9 +464,35 @@ final class PaymentHoodInvoice
             'transactionId' => $paymentId,
             'amount' => $payment['amount'],
             'capturedAmount' => $payment['capturedAmount'],
+            'refundedAmount' => $payment['refundedAmount'] ?? null,
+            'dispute' => $payment['dispute'] ?? null,
+            'review' => $payment['review'] ?? null,
             'provider' => $provider !== '' ? $provider : null,
             'recordedPaymentId' => $recordedPaymentId !== '' ? $recordedPaymentId : null,
         ]);
+
+        // Captured, not to be recorded as it is (refunded, or not ready to fulfil), and its capture not recorded as the client
+        // area takes it (isPaymentRecorded(): a capture version 1 recorded of another amount is another payment's): an
+        // invoice's still to be paid (applyUnrecorded()); or the reversal of one this module cancelled for this payment, whose
+        // pending orders a later read cancels where its first cancel did not go through. An invoice an admin cancelled by
+        // hand is never touched.
+        $isUnrecorded = $payment['status'] === 'captured' && $state !== 'Captured' && !self::isPaymentRecorded($invoiceId, $payment);
+        if ($isUnrecorded && (in_array($invoice['status'], self::UNPAID_STATUSES, true)
+                || ($invoice['status'] === 'Cancelled' && !empty($payment['isReversed']) && self::isCancelledFor($invoice, $paymentId)))) {
+            return self::applyUnrecorded($invoiceId, $appId, $payment, $source, $invoice);
+        }
+
+        // A refund changes any other invoice only where WHMCS recorded the refunded payment's capture: never one paid otherwise.
+        if ($state === 'Refunded' && !self::isCaptureRecorded($invoiceId, $paymentId)) {
+            PaymentHoodHandler::safeLogModuleCall('callback_refund_without_capture', [
+                'invoiceId' => $invoiceId,
+                'paymentId' => $paymentId,
+            ], [
+                '_result' => 'WHMCS recorded no capture of this payment on the invoice: its refund changes nothing of it.',
+            ]);
+
+            return self::result(true, self::OUTCOME_PENDING);
+        }
 
         // The invoice's binding and notes follow its own payment: the one recorded on it, or, while it is not settled,
         // the latest. Another payment's change (a second payment of a paid invoice, another payment's refund) leaves them.
@@ -436,16 +516,263 @@ final class PaymentHoodInvoice
         }
 
         if ($state === 'Failed') {
-            $failed = self::applyFailed($invoiceId, $payment, $source);
+            $failed = self::applyFailed($invoiceId, $appId, $payment, $source);
             return self::result($failed['processed'] && $processed, $failed['outcome']);
         }
 
-        // On its way, held for review or disputed: nothing changes yet.
-        if ($source !== self::SOURCE_RETURN) {
+        // On its way, held for review or disputed: nothing changes yet. The gateway log has it from an event alone: the
+        // renewal cron and the client area read a payment again and again.
+        if ($source === self::SOURCE_EVENT) {
             self::logTransaction($payment['raw'], 'Pending');
         }
 
         return self::result(self::reviewBookedRefunds($invoiceId, $appId, $paymentId) && $processed, self::OUTCOME_PENDING);
+    }
+
+    /**
+     * A captured payment that WHMCS did not record, and is not to record as it is, of an invoice still to be paid: its
+     * first read shows several steps at once. The invoice is bound to it, and never marked paid by it.
+     *
+     * One whose money went back (refunded in full, a dispute lost) did not go through: a renewal's unpaid invoice, or a new
+     * order's that this module may cancel (isCancellable()), goes as a failed payment's (applyFailed()); so does the
+     * redelivery of one this module cancelled for it. Any other is the shop's to check (tellOnce()), and the invoice stays
+     * unpaid: one refunded in part, disputed, held for review or on hold; or one whose money went back from an invoice that
+     * is not to be cancelled (paid in part, moved to another way to pay, in collections or awaiting another payment).
+     */
+    private static function applyUnrecorded(int $invoiceId, string $appId, array $payment, string $source, array $invoice): array
+    {
+        $paymentId = (string) $payment['paymentId'];
+        $provider = is_string($payment['provider'] ?? null) ? (string) $payment['provider'] : '';
+        if (!self::bind($invoiceId, $appId, $paymentId, $provider)) {
+            return self::result(false, self::OUTCOME_PENDING);
+        }
+
+        $processed = self::updateNotes($invoiceId, $invoice, $provider, (string) $payment['stateLabel']);
+        if (!empty($payment['isReversed']) && ($invoice['status'] === 'Cancelled' || ($invoice['status'] === 'Unpaid'
+                    && (self::isRecurringRenewalInvoice($invoiceId) || self::isCancellable($invoiceId))))) {
+            $failed = self::applyFailed($invoiceId, $appId, $payment, $source);
+            return self::result($failed['processed'] && $processed, $failed['outcome']);
+        }
+
+        if ($source === self::SOURCE_EVENT) {
+            self::logTransaction($payment['raw'], 'Pending');
+        }
+
+        $told = self::tellOnce($invoiceId, $appId, $payment, self::HELD_OUTCOME);
+        return self::result($told && self::reviewBookedRefunds($invoiceId, $appId, $paymentId) && $processed, self::OUTCOME_PENDING);
+    }
+
+    /**
+     * Tells the shop's admins of a payment of the invoice they are to check (PaymentHoodHandler::reportPaymentToCheck()),
+     * then notes it on the invoice, once per payment and what it shows: its state, its amounts and its dispute, the note's
+     * start (checkMarker()), so a refund that grows, or a dispute that comes, is noted and told again. The note is written
+     * only once they were told, so a report that did not go through is sent on a later read. False where either did not
+     * go through: the payment is then not processed.
+     *
+     * @param string $outcome What became of the invoice, for the note's end.
+     */
+    private static function tellOnce(int $invoiceId, string $appId, array $payment, string $outcome): bool
+    {
+        // Read again: the notes just changed.
+        $invoice = self::readInvoice($invoiceId);
+        if ($invoice === null) {
+            return false;
+        }
+
+        $marker = self::checkMarker($payment);
+        $notes = trim(is_string($invoice['notes'] ?? null) ? $invoice['notes'] : '');
+        if (stripos($notes, $marker) !== false) {
+            return true;
+        }
+
+        $paymentId = (string) $payment['paymentId'];
+        $line = $marker . self::checkDetails($payment) . ' ' . $outcome;
+        if (!PaymentHoodHandler::reportPaymentToCheck($invoiceId, $appId, $paymentId, $line)) {
+            return false;
+        }
+
+        if (self::whmcs('UpdateInvoice', ['invoiceid' => $invoiceId, 'notes' => $notes !== '' ? $notes . "\n" . $line : $line]) === null) {
+            return false;
+        }
+
+        PaymentHoodHandler::safeLogModuleCall('callback_payment_to_check', [
+            'invoiceId' => $invoiceId,
+            'transactionId' => $paymentId,
+            '_note' => "ATTENTION: PaymentHood payment $paymentId of invoice #$invoiceId was captured, and is not recorded as it is ({$payment['stateLabel']}): check it in PaymentHood's console, and settle the invoice.",
+        ], [
+            'paymentState' => $payment['state'],
+            'note' => $line,
+            '_result' => 'The shop\'s admins told, then the invoice noted: once for what the payment shows now.',
+        ]);
+
+        return true;
+    }
+
+    /**
+     * The start of a note of a payment the shop is to check, what makes it once (tellOnce()): its id, its state, and its
+     * facts (factsOf(): its amounts, its dispute, its review hold), ended by a period so no other state's start is part of
+     * it. Plain, as a client reads the notes on the invoice and its PDF.
+     */
+    private static function checkMarker(array $payment): string
+    {
+        return 'PaymentHood payment ' . $payment['paymentId'] . ', ' . strtolower((string) $payment['stateLabel']) . ': '
+            . self::factsOf($payment) . '.';
+    }
+
+    /**
+     * What a captured payment's notes name, each amount written one way (PaymentHoodV2::normalizeMoney()): what it took,
+     * what went back where anything did, its dispute, and its review hold where its state does not say it already.
+     */
+    private static function factsOf(array $payment): string
+    {
+        $facts = 'paid ' . self::moneyText($payment['capturedAmount'] ?? null, $payment['capturedCurrency'] ?? null);
+        if (PaymentHoodV2::compareMoney($payment['refundedAmount'] ?? null, '0') === 1) {
+            $facts .= ', refunded ' . self::moneyText($payment['refundedAmount'] ?? null, $payment['refundedCurrency'] ?? null);
+        }
+
+        $dispute = $payment['dispute'] ?? null;
+        if (is_string($dispute) && $dispute !== '') {
+            $facts .= ', dispute ' . $dispute;
+        }
+
+        return ($payment['review'] ?? null) === 'held' && ($payment['stateLabel'] ?? '') !== 'Held for review' ? $facts . ', held for review' : $facts;
+    }
+
+    /** What else a held payment's note says, where its state does not: an operation on its way, or of an outcome unknown. */
+    private static function checkDetails(array $payment): string
+    {
+        $label = (string) ($payment['stateLabel'] ?? '');
+        $details = '';
+        $operation = $payment['raw']['pendingOperation'] ?? null;
+        if (is_string($operation) && $operation !== '' && $label !== 'Refund on its way') {
+            $details .= ' A ' . $operation . ' of it is on its way.';
+        }
+
+        if (($payment['raw']['lastOperationResult'] ?? null) === 'unknown' && $label !== 'Refund outcome unknown') {
+            $details .= ' The outcome of its last operation is not known yet.';
+        }
+
+        return $details;
+    }
+
+    /** An amount of a payment in a note, written one way ("10.00 USD", "10.005 KWD"), or that PaymentHood did not tell it. */
+    private static function moneyText($value, $currency): string
+    {
+        $amount = PaymentHoodV2::normalizeMoney($value);
+        if ($amount === null) {
+            return '(an amount PaymentHood did not tell)';
+        }
+
+        $code = is_string($currency) ? strtoupper(trim($currency)) : '';
+        return $amount . ($code !== '' ? ' ' . $code : '');
+    }
+
+    /**
+     * How a captured payment's money went back, for its notes: refunded in full, its dispute lost, or both; '' for a
+     * payment whose money did not (PaymentHoodV2::view()'s isReversed).
+     */
+    private static function reversal(array $payment): string
+    {
+        if (empty($payment['isReversed'])) {
+            return '';
+        }
+
+        if (empty($payment['isRefundedInFull'])) {
+            return 'its dispute was lost';
+        }
+
+        return self::isLostToDispute($payment) ? 'it was refunded in full, and its dispute was lost' : 'it was refunded in full';
+    }
+
+    /** Whether a payment's money went back by a dispute lost, refunded in full too or not: its admins are told of it. */
+    private static function isLostToDispute(array $payment): bool
+    {
+        return !empty($payment['isReversed']) && ($payment['dispute'] ?? null) === 'lost';
+    }
+
+    /** The start of the note of a new order's invoice this module cancelled as the payment did not go through. */
+    private static function cancelMarker(string $paymentId): string
+    {
+        return 'PaymentHood payment ' . $paymentId . ' did not go through';
+    }
+
+    /** The start of a renewal's note of its failed payment, what makes its customer's mail once (mailFailedRenewalOnce()). */
+    private static function renewalMarker(string $paymentId): string
+    {
+        return 'PaymentHood renewal payment ' . $paymentId . ' failed';
+    }
+
+    /** Whether this module cancelled the invoice as this payment did not go through: its own note of it says so. */
+    private static function isCancelledFor(array $invoice, string $paymentId): bool
+    {
+        $notes = is_string($invoice['notes'] ?? null) ? $invoice['notes'] : '';
+        return stripos($notes, self::cancelMarker($paymentId)) !== false;
+    }
+
+    /**
+     * Whether an invoice may be cancelled as its payment did not go through: a new order's, unpaid, still to be paid
+     * through PaymentHood, with no incoming transaction of a positive amount (of any gateway) and no credit applied, and
+     * pending orders alone awaiting it, one at least a checkout's (hasCheckoutOrder()). One that is not (standalone, an
+     * order of it accepted by hand, moved to another gateway, paid in part, credit applied) is left unpaid for the shop.
+     * What WHMCS writes after this read is not seen. A database error is let out.
+     */
+    private static function isCancellable(int $invoiceId): bool
+    {
+        $invoice = Capsule::table('tblinvoices')->where('id', $invoiceId)->first();
+        return $invoice !== null && $invoice->status === 'Unpaid'
+            && strtolower(trim((string) ($invoice->paymentmethod ?? ''))) === PaymentHoodHandler::PAYMENTHOOD_GATEWAY
+            && round((float) ($invoice->credit ?? 0), 2) < 0.01
+            && !Capsule::table('tblaccounts')->where('invoiceid', $invoiceId)->where('amountin', '>', 0)->exists()
+            && self::hasCheckoutOrder($invoiceId);
+    }
+
+    /**
+     * Whether the invoice awaits pending orders alone, one at least that WHMCS made: a checkout's, an orphan one this
+     * module linked to it among them. One order linked to it that is not pending (accepted, active, ended) makes it that
+     * order's receivable too. The order this module makes for an invoice paid without one
+     * (PaymentHoodHandler::OWN_ORDER_NOTE) is no checkout's: a standalone invoice (a manual invoice, an upgrade's) has one
+     * as soon as its customer opens its payment page. A database error is let out.
+     */
+    private static function hasCheckoutOrder(int $invoiceId): bool
+    {
+        $ownNote = '/' . preg_quote(PaymentHoodHandler::OWN_ORDER_NOTE . $invoiceId, '/') . '(?!\d)/';
+        $hasCheckoutOrder = false;
+        foreach (Capsule::table('tblorders')->where('invoiceid', $invoiceId)->get() as $order) {
+            if ((string) ($order->status ?? '') !== 'Pending') {
+                return false;
+            }
+
+            $hasCheckoutOrder = $hasCheckoutOrder || preg_match($ownNote, (string) ($order->notes ?? '')) !== 1;
+        }
+
+        return $hasCheckoutOrder;
+    }
+
+    /**
+     * Whether what the invoice was paid is this payment's capture alone: no credit was applied, and its one incoming
+     * transaction is this payment's, by its id, or by a number version 1 gave it where it is recorded under no id of its own
+     * and the number's amount is its captured amount (as isPaymentRecorded() takes it). Any other transaction is another
+     * payment's, a number of version 1 too. Only then does the payment's refund in full refund the invoice. A database
+     * error is let out.
+     *
+     * @param array $payment PaymentHoodV2::view()
+     */
+    private static function isPaidByPaymentAlone(int $invoiceId, array $payment): bool
+    {
+        $credit = Capsule::table('tblinvoices')->where('id', $invoiceId)->value('credit');
+        $rows = [];
+        foreach (Capsule::table('tblaccounts')->where('invoiceid', $invoiceId)->where('amountin', '>', 0)->get() as $row) {
+            $rows[] = $row;
+        }
+
+        if (round((float) ($credit ?? 0), 2) >= 0.01 || count($rows) !== 1 || (string) $rows[0]->gateway !== PaymentHoodHandler::PAYMENTHOOD_GATEWAY) {
+            return false;
+        }
+
+        $transactionId = (string) $rows[0]->transid;
+        return $transactionId === (string) $payment['paymentId']
+            || (ctype_digit($transactionId) && is_numeric($payment['capturedAmount'] ?? null)
+                && round((float) $rows[0]->amountin, 2) === round((float) $payment['capturedAmount'], 2));
     }
 
     /**
@@ -574,8 +901,11 @@ final class PaymentHoodInvoice
     }
 
     /**
-     * Refunded: the invoice marked Refunded, its notes kept with the refund below them, and a refund made outside WHMCS
-     * booked in its ledger. applyLocked() let only a payment whose capture WHMCS recorded come here.
+     * Refunded: the invoice marked Refunded where the payment was refunded in full and its capture was all the invoice was
+     * paid (isPaidByPaymentAlone()); one refunded in part, or one of several payments of the invoice, leaves it as it is,
+     * as WHMCS keeps an invoice it refunds in part, and an invoice marked Refunded before stays so. Its notes are kept with
+     * the refund below them, and a refund made outside WHMCS is booked in its ledger. applyLocked() let only a payment
+     * whose capture WHMCS recorded come here.
      */
     private static function applyRefunded(int $invoiceId, string $appId, array $payment, string $source): array
     {
@@ -589,13 +919,21 @@ final class PaymentHoodInvoice
             self::logTransaction($payment['raw'], 'Refunded');
         }
 
+        // A refund not in full, whose amounts do not say it is in part (on its way, its outcome unknown, a capture of no
+        // amount told), is noted by its state line alone (updateNotes()).
+        // Refunded is a paid invoice's end alone: an unpaid one whose installment went back is due again, and a cancelled
+        // one stays cancelled. Its payment's capture covered its total, and was all it was paid.
+        $isInFull = !empty($payment['isRefundedInFull']);
+        $coversTotal = PaymentHoodV2::compareMoney($payment['capturedAmount'] ?? null, (string) ($invoice['total'] ?? ''));
         $update = [];
-        if ($invoice['status'] !== 'Refunded') {
+        if ($isInFull && $invoice['status'] === 'Paid' && $coversTotal !== null && $coversTotal >= 0
+            && self::isPaidByPaymentAlone($invoiceId, $payment)) {
             $update['status'] = 'Refunded';
         }
+        $note = $isInFull ? self::REFUND_NOTE : (($payment['stateLabel'] ?? '') === 'Refunded in part' ? self::PART_REFUND_NOTE : '');
         $notes = trim(is_string($invoice['notes'] ?? null) ? $invoice['notes'] : '');
-        if (stripos($notes, self::REFUND_NOTE) === false) {
-            $update['notes'] = $notes !== '' ? $notes . "\n" . self::REFUND_NOTE : self::REFUND_NOTE;
+        if ($note !== '' && stripos($notes, $note) === false) {
+            $update['notes'] = $notes !== '' ? $notes . "\n" . $note : $note;
         }
         if ($update !== [] && self::whmcs('UpdateInvoice', ['invoiceid' => $invoiceId] + $update) === null) {
             return self::result(false, self::OUTCOME_REFUNDED);
@@ -841,12 +1179,18 @@ final class PaymentHoodInvoice
     }
 
     /**
-     * Failed: a renewal's invoice stays unpaid, and its customer is mailed once per payment (unless the payment expired
-     * unused); a new order's invoice is cancelled, and its pending orders only once the invoice is. An invoice whose
-     * status, or kind, could not be read is never cancelled; one that is cancelled already (a redelivery) still has its
-     * pending orders cancelled.
+     * Failed: a new order's invoice is cancelled where this module may cancel it (isCancellable()), and its pending orders
+     * only once the invoice is; a renewal's invoice, or one the module may not cancel, stays unpaid, and its customer is
+     * mailed once per payment (unless the payment expired unused). An invoice whose status, or kind, could not be read is
+     * never cancelled. One that is cancelled already has its pending orders cancelled on a later read only where this
+     * module cancelled it for this payment (its own note says so): one an admin cancelled by hand is never touched.
+     *
+     * A payment captured whose money went back before WHMCS recorded it (applyUnrecorded()) did not go through, and goes
+     * this way too: its note names how, and what it paid and refunded. A dispute lost is told to the shop's admins
+     * (tellOnce()), right after the invoice is cancelled, or once its renewal's note is written, and again on a later read
+     * where that did not go through.
      */
-    private static function applyFailed(int $invoiceId, array $payment, string $source): array
+    private static function applyFailed(int $invoiceId, string $appId, array $payment, string $source): array
     {
         // Read again: the notes just changed.
         $invoice = self::readInvoice($invoiceId);
@@ -854,33 +1198,48 @@ final class PaymentHoodInvoice
             return self::result(false, self::OUTCOME_PENDING);
         }
 
+        $paymentId = (string) $payment['paymentId'];
         $status = $invoice['status'];
-        if ($status === 'Paid' || $status === 'Refunded') {
+        if ($status === 'Paid' || $status === 'Refunded' || ($status === 'Cancelled' && !self::isCancelledFor($invoice, $paymentId))) {
             PaymentHoodHandler::safeLogModuleCall('callback_failed_duplicate_skipped', [
                 'invoiceId' => $invoiceId,
                 'source' => $source,
             ], [
                 'currentStatus' => $status,
-                '_result' => "Invoice #$invoiceId is $status: a failed payment changes nothing of it.",
+                '_result' => "Invoice #$invoiceId is $status" . ($status === 'Cancelled' ? ', not by this module for this payment' : '')
+                    . ': a failed payment changes nothing of it.',
             ]);
             return self::result(true, self::OUTCOME_FAILED);
         }
 
         if ($status === 'Cancelled') {
-            return self::result(self::changePendingOrders($invoiceId, 'CancelOrder'), self::OUTCOME_FAILED);
+            $cancelled = self::changePendingOrders($invoiceId, 'CancelOrder');
+            return self::result(self::tellLostDispute($invoiceId, $appId, $payment, 'This invoice is cancelled.') && $cancelled,
+                self::OUTCOME_FAILED);
         }
 
-        if ($source !== self::SOURCE_RETURN) {
+        // The gateway log has it from an event alone: the renewal cron and the client area read a payment again and again.
+        if ($source === self::SOURCE_EVENT) {
             self::logTransaction($payment['raw'], 'Failed');
         }
 
         // A database error lets out of here: an invoice whose kind is not known is not cancelled.
-        if (self::isRecurringRenewalInvoice($invoiceId)) {
-            return self::result(self::mailFailedRenewalOnce($invoiceId, $payment, $invoice), self::OUTCOME_FAILED);
+        $isRenewal = self::isRecurringRenewalInvoice($invoiceId);
+        if ($isRenewal || !self::isCancellable($invoiceId)) {
+            return self::result(self::mailFailedOnce($invoiceId, $appId, $payment, $invoice, $isRenewal), self::OUTCOME_FAILED);
         }
 
-        // A new order's failure is final: its invoice is cancelled, its notes kept with the reason below them.
-        $reason = !empty($payment['isUnusedExpiry']) ? 'Payment expired unused via PaymentHood' : 'Payment failed via PaymentHood';
+        // A new order's failure is final: its invoice is cancelled, its notes kept with the reason below them, which names the
+        // payment (isCancelledFor()).
+        $reversal = self::reversal($payment);
+        if ($reversal !== '') {
+            $why = $reversal . ' (' . self::factsOf($payment) . ')';
+        } elseif (!empty($payment['isUnusedExpiry'])) {
+            $why = 'it expired unused';
+        } else {
+            $why = ($payment['status'] ?? '') === 'canceled' ? 'it was canceled' : 'it failed';
+        }
+        $reason = self::cancelMarker($paymentId) . ': ' . $why . '.';
         $notes = trim(is_string($invoice['notes'] ?? null) ? $invoice['notes'] : '');
         $cancelled = self::whmcs('UpdateInvoice', [
             'invoiceid' => $invoiceId,
@@ -891,6 +1250,8 @@ final class PaymentHoodInvoice
             return self::result(false, self::OUTCOME_PENDING);
         }
 
+        // Told right after the cancel, before its orders, which may not all go through.
+        $told = self::tellLostDispute($invoiceId, $appId, $payment, 'This invoice is cancelled.');
         $processed = self::changePendingOrders($invoiceId, 'CancelOrder');
         $emailStatus = self::sendInvoiceEmail($invoiceId, self::cancelledFailureTemplate());
         PaymentHoodHandler::safeLogModuleCall('callback_payment_failed', [
@@ -898,52 +1259,78 @@ final class PaymentHoodInvoice
             'transactionId' => $payment['paymentId'],
             'isRecurringRenewalInvoice' => 0,
         ], [
+            'reason' => $reason,
             'emailSent' => $emailStatus['sent'] ? 1 : 0,
             'emailMethod' => $emailStatus['method'],
             'emailError' => $emailStatus['error'],
-            '_result' => 'Invoice cancelled, then its pending orders; one final mail attempted.',
+            '_result' => $processed
+                ? 'Invoice cancelled, then its pending orders; one final mail attempted.'
+                : 'Invoice cancelled; WHMCS did not cancel every pending order of it, which a later read tries again; one final mail attempted.',
         ]);
 
-        return self::result($processed, self::OUTCOME_FAILED);
+        return self::result($processed && $told, self::OUTCOME_FAILED);
+    }
+
+    /** A dispute lost told to the shop's admins once (tellOnce()); true for a payment that lost none. */
+    private static function tellLostDispute(int $invoiceId, string $appId, array $payment, string $outcome): bool
+    {
+        return !self::isLostToDispute($payment) || self::tellOnce($invoiceId, $appId, $payment, $outcome);
     }
 
     /**
-     * A failed renewal's customer is mailed once per payment, as an event comes at least once: the invoice's note of the
-     * payment's failure is written first, and a payment it names is not mailed of again. A mail that then fails is
-     * logged, not sent twice.
+     * A failed payment of an invoice that stays unpaid (a renewal's, or one the module may not cancel): its customer is
+     * mailed once per payment, as an event comes at least once. The invoice's note of the payment's failure is written
+     * first, and a payment it names is not mailed of again (its marker, which every reason's note starts with; a renewal's
+     * is the one of 1.5.1). A mail that then fails is logged, not sent twice. A dispute lost is told to the shop's admins,
+     * and again on a later read where that did not go through.
      */
-    private static function mailFailedRenewalOnce(int $invoiceId, array $payment, array $invoice): bool
+    private static function mailFailedOnce(int $invoiceId, string $appId, array $payment, array $invoice, bool $isRenewal): bool
     {
         $paymentId = (string) $payment['paymentId'];
         if (!empty($payment['isUnusedExpiry'])) {
             PaymentHoodHandler::safeLogModuleCall('callback_payment_failed', ['invoiceId' => $invoiceId, 'transactionId' => $paymentId,
-                'isRecurringRenewalInvoice' => 1], ['_result' => 'Renewal invoice left Unpaid; no mail, as the payment expired unused.']);
+                'isRecurringRenewalInvoice' => $isRenewal ? 1 : 0], ['_result' => 'Invoice left Unpaid; no mail, as the payment expired unused.']);
             return true;
         }
 
-        $note = 'PaymentHood renewal payment ' . $paymentId . ' failed.';
+        $marker = $isRenewal ? self::renewalMarker($paymentId) : self::failureMarker($paymentId);
+        $reversal = self::reversal($payment);
+        if ($reversal !== '') {
+            $note = $marker . ': ' . $reversal . ' (' . self::factsOf($payment) . ').';
+        } else {
+            $note = $isRenewal ? $marker . '.' : $marker . ': this invoice stays unpaid.';
+        }
+        // Once per payment whatever the invoice was taken for: its kind may read otherwise later (a due date moved).
         $notes = trim(is_string($invoice['notes'] ?? null) ? $invoice['notes'] : '');
-        if (stripos($notes, $note) !== false) {
-            return true;
+        if (stripos($notes, self::renewalMarker($paymentId)) === false && stripos($notes, self::failureMarker($paymentId)) === false) {
+            if (self::whmcs('UpdateInvoice', ['invoiceid' => $invoiceId, 'notes' => $notes !== '' ? $notes . "\n" . $note : $note]) === null) {
+                return false;
+            }
+
+            $emailStatus = self::sendInvoiceEmail($invoiceId, self::recurringFailureTemplate());
+            PaymentHoodHandler::safeLogModuleCall('callback_payment_failed', [
+                'invoiceId' => $invoiceId,
+                'transactionId' => $paymentId,
+                'isRecurringRenewalInvoice' => $isRenewal ? 1 : 0,
+            ], [
+                'emailSent' => $emailStatus['sent'] ? 1 : 0,
+                'emailMethod' => $emailStatus['method'],
+                'emailError' => $emailStatus['error'],
+                '_result' => 'Invoice left Unpaid for another way to pay; its customer mailed once for this payment; no order changed.',
+            ]);
         }
 
-        if (self::whmcs('UpdateInvoice', ['invoiceid' => $invoiceId, 'notes' => $notes !== '' ? $notes . "\n" . $note : $note]) === null) {
-            return false;
-        }
+        return self::tellLostDispute($invoiceId, $appId, $payment, 'This invoice stays unpaid.');
+    }
 
-        $emailStatus = self::sendInvoiceEmail($invoiceId, self::recurringFailureTemplate());
-        PaymentHoodHandler::safeLogModuleCall('callback_payment_failed', [
-            'invoiceId' => $invoiceId,
-            'transactionId' => $paymentId,
-            'isRecurringRenewalInvoice' => 1,
-        ], [
-            'emailSent' => $emailStatus['sent'] ? 1 : 0,
-            'emailMethod' => $emailStatus['method'],
-            'emailError' => $emailStatus['error'],
-            '_result' => 'Renewal invoice left Unpaid for a retry; its customer mailed once for this payment; no order changed.',
-        ]);
-
-        return true;
+    /**
+     * The start of the note of an invoice left unpaid as its payment failed, where it is not a renewal's: never the start
+     * of a cancel's note (cancelMarker()), so an invoice cancelled by hand after it is not taken for one this module
+     * cancelled.
+     */
+    private static function failureMarker(string $paymentId): string
+    {
+        return 'PaymentHood payment ' . $paymentId . ' failed';
     }
 
     /** The invoice's PaymentHood captures in WHMCS's ledger. A database error is let out. */
@@ -990,6 +1377,76 @@ final class PaymentHoodInvoice
         $currency = $payment['capturedCurrency'] ?? null;
         return is_numeric($captured) && is_string($currency) && trim($currency) !== ''
             && self::isRecordedByV1Number($invoiceId, $captured);
+    }
+
+    /**
+     * Where an unpaid invoice's PaymentHood payment leaves its client's other ways to pay (another gateway, credit):
+     * - 'open' while it may still be paid or settle: created, pending, authorized, captured and ready but not recorded yet,
+     *   or in a status this version does not know;
+     * - 'held' while it is captured and not recorded, but not ready to fulfil and its money not gone back (refunded in
+     *   part, disputed, held for review, on hold): the shop checks it, and the client pays no other way meanwhile, as
+     *   PaymentHood keeps money of it;
+     * - 'closing' where its money went back (refunded in full, a dispute lost) from a new order's invoice this module
+     *   cancels (isCancellable()): no other way to pay until it is cancelled;
+     * - 'ended' where it failed, was canceled or expired, its money went back from a renewal's invoice or one the client
+     *   was sent to pay another way, or its capture is recorded on the invoice (isPaymentRecorded(), as apply() takes it).
+     * A database error is let out.
+     *
+     * @param array $payment PaymentHoodV2::view()
+     */
+    public static function standing(int $invoiceId, array $payment): string
+    {
+        $status = (string) ($payment['status'] ?? '');
+        if (in_array($status, ['failed', 'canceled', 'expired'], true)) {
+            return 'ended';
+        }
+
+        if ($status !== 'captured') {
+            return 'open';
+        }
+
+        if (self::isPaymentRecorded($invoiceId, $payment)) {
+            return 'ended';
+        }
+
+        if (empty($payment['isReversed'])) {
+            return ($payment['state'] ?? '') === 'Captured' ? 'open' : 'held';
+        }
+
+        return self::isRecurringRenewalInvoice($invoiceId) || !self::isCancellable($invoiceId) ? 'ended' : 'closing';
+    }
+
+    /**
+     * Whether an unpaid invoice's payment, read where nothing applies it (the client area), shows what its events or the
+     * customer's return would have applied, and was not, as they were missed: one captured and ready, not recorded; one
+     * held whose note is not on the invoice (its admins not told); one whose money went back of a new order's invoice not
+     * cancelled yet; or of a renewal's whose failure is not noted, or whose dispute lost is not told; or of an invoice not
+     * to be cancelled, not told. A database error is let out.
+     *
+     * @param array $payment PaymentHoodV2::view()
+     */
+    public static function needsApplying(int $invoiceId, array $payment): bool
+    {
+        if (($payment['status'] ?? '') !== 'captured' || self::isPaymentRecorded($invoiceId, $payment)) {
+            return false;
+        }
+
+        if (($payment['state'] ?? '') === 'Captured') {
+            return true;
+        }
+
+        $notes = (string) Capsule::table('tblinvoices')->where('id', $invoiceId)->value('notes');
+        $isTold = stripos($notes, self::checkMarker($payment)) !== false;
+        if (empty($payment['isReversed'])) {
+            return !$isTold;
+        }
+
+        if (self::isRecurringRenewalInvoice($invoiceId)) {
+            return stripos($notes, self::renewalMarker((string) $payment['paymentId'])) === false
+                || (self::isLostToDispute($payment) && !$isTold);
+        }
+
+        return self::isCancellable($invoiceId) || !$isTold;
     }
 
     /** Whether version 1 recorded a capture of this amount on the invoice, under its number. */
@@ -1127,20 +1584,32 @@ final class PaymentHoodInvoice
     }
 
     /**
-     * Whether the invoice is a renewal: one of a hosting service that recurs, Active or Suspended (a new subscription's
-     * is Pending), due when the service is. A database error is let out: an invoice whose kind is not known is not
-     * cancelled.
+     * Whether the invoice is a renewal, due when what it renews is: a hosting service that recurs and is not Pending (a
+     * new one's is), as since 1.5.0; or a service's addon that recurs, or a domain, Active or Suspended. A domain's renewal
+     * is its invoice item of type Domain (a new registration or a transfer has its own type). A database error is let out:
+     * an invoice whose kind is not known is not cancelled.
      */
     private static function isRecurringRenewalInvoice(int $invoiceId): bool
     {
         $dueDate = (string) Capsule::table('tblinvoices')->where('id', $invoiceId)->value('duedate');
-        $serviceIds = Capsule::table('tblinvoiceitems')->where('invoiceid', $invoiceId)->where('type', 'Hosting')->pluck('relid');
-        foreach ($serviceIds as $serviceId) {
-            $service = Capsule::table('tblhosting')->where('id', $serviceId)->first();
-            if ($service !== null
-                && !in_array((string) ($service->billingcycle ?? ''), ['One Time', 'Free', ''], true)
-                && !in_array((string) ($service->domainstatus ?? ''), ['Pending', ''], true)
-                && $dueDate !== '' && (string) ($service->nextduedate ?? '') === $dueDate) {
+
+        // Each item's kind: its table, the column of its status there, and the statuses it is renewed in (null: any but
+        // Pending).
+        $kinds = [
+            'Hosting' => ['tblhosting', 'domainstatus', null],
+            'Addon' => ['tblhostingaddons', 'status', ['Active', 'Suspended']],
+            'Domain' => ['tbldomains', 'status', ['Active', 'Suspended']],
+        ];
+        $items = Capsule::table('tblinvoiceitems')->where('invoiceid', $invoiceId)->whereIn('type', array_keys($kinds))->get();
+        foreach ($items as $item) {
+            // MySQL matched the type without regard to case.
+            [$table, $statusColumn, $statuses] = $kinds[ucfirst(strtolower((string) $item->type))] ?? $kinds['Hosting'];
+            $recurring = Capsule::table($table)->where('id', $item->relid)->first();
+            $status = (string) ($recurring->$statusColumn ?? '');
+            if ($recurring !== null
+                && ($table === 'tbldomains' || !in_array((string) ($recurring->billingcycle ?? ''), ['One Time', 'Free', ''], true))
+                && ($statuses !== null ? in_array($status, $statuses, true) : !in_array($status, ['Pending', ''], true))
+                && $dueDate !== '' && (string) ($recurring->nextduedate ?? '') === $dueDate) {
                 return true;
             }
         }

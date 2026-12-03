@@ -337,27 +337,51 @@ Capsule::table('tblaccounts')->insert(['gateway' => 'paymenthood', 'invoiceid' =
 // A payment's id recorded on another invoice (by hand, say) is not this invoice's capture.
 Capsule::table('tblaccounts')->insert(['gateway' => 'paymenthood', 'invoiceid' => 99, 'transid' => 'P76', 'amountin' => '10.00',
     'fees' => '0.00', 'amountout' => '0.00']);
-$blocking = [61 => answer(0, ''), 62 => answer(200, ['nextPageToken' => null]), 63 => answer(200, ['payments' => []])];
-foreach ([64 => ['created', []], 65 => ['pending', []], 66 => ['authorized', []], 67 => ['captured', []], 68 => ['captured', []],
+// A renewal, and a new order still to be paid through PaymentHood with nothing paid on it, its order pending.
+Capsule::$tables['tblinvoices'][77] = (object) ['id' => 77, 'userid' => 5, 'status' => 'Unpaid', 'paymentmethod' => 'paymenthood',
+    'total' => '10.00', 'notes' => '', 'duedate' => '2026-12-01'];
+Capsule::$tables['tblinvoiceitems'][77] = (object) ['id' => 77, 'invoiceid' => 77, 'type' => 'Hosting', 'relid' => 77];
+Capsule::$tables['tblhosting'][77] = (object) ['id' => 77, 'billingcycle' => 'Monthly', 'domainstatus' => 'Active', 'nextduedate' => '2026-12-01'];
+Capsule::$tables['tblinvoices'][78] = (object) ['id' => 78, 'userid' => 5, 'status' => 'Unpaid', 'paymentmethod' => 'paymenthood',
+    'total' => '10.00', 'notes' => ''];
+Capsule::$tables['tblorders'][78] = (object) ['id' => 78, 'invoiceid' => 78, 'userid' => 5, 'status' => 'Pending', 'paymentmethod' => 'paymenthood'];
+// A standalone invoice, with the order this module made for it as its customer opened its payment page.
+Capsule::$tables['tblinvoices'][79] = (object) ['id' => 79, 'userid' => 5, 'status' => 'Unpaid', 'paymentmethod' => 'paymenthood',
+    'total' => '10.00', 'notes' => ''];
+Capsule::$tables['tblorders'][79] = (object) ['id' => 79, 'invoiceid' => 79, 'userid' => 5, 'status' => 'Pending', 'paymentmethod' => 'paymenthood',
+    'notes' => 'Linked to existing invoice #79'];
+$ready = ['readyForFulfillment' => true, 'capturedAmount' => ['value' => '10.00', 'currency' => 'USD']];
+$lost = ['dispute' => ['status' => 'lost'], 'capturedAmount' => ['value' => '10.00', 'currency' => 'USD']];
+$lookups = [61 => answer(0, ''), 62 => answer(200, ['nextPageToken' => null]), 63 => answer(200, ['payments' => []])];
+foreach ([64 => ['created', []], 65 => ['pending', []], 66 => ['authorized', []], 67 => ['captured', $ready], 68 => ['captured', $ready],
              69 => ['failed', []], 70 => ['canceled', []], 71 => ['expired', []],
              72 => ['captured', ['refundedAmount' => ['value' => '10.00', 'currency' => 'USD']]], 73 => ['captured', ['capturedAmount' => ['value' => '4.00', 'currency' => 'USD']]],
              74 => ['captured', ['capturedAmount' => ['value' => '10.00', 'currency' => 'USD']]],
-             75 => ['captured', ['capturedAmount' => ['value' => '4.00']]], 76 => ['captured', []]]
+             75 => ['captured', ['capturedAmount' => ['value' => '4.00']]], 76 => ['captured', []], 77 => ['captured', $lost], 78 => ['captured', $lost],
+             79 => ['captured', $lost]]
          as $invoiceId => [$status, $more]) {
-    $blocking[$invoiceId] = answer(200, ['payments' => [v2Payment('P' . $invoiceId, $status, ['referenceId' => (string) $invoiceId] + $more)]]);
+    $lookups[$invoiceId] = answer(200, ['payments' => [v2Payment('P' . $invoiceId, $status, ['referenceId' => (string) $invoiceId] + $more)]]);
 }
+$states = [];
 $blocked = [];
-foreach ($blocking as $invoiceId => $lookup) {
+foreach ($lookups as $invoiceId => $lookup) {
     $reset([$lookup]);
+    $states[$invoiceId] = paymenthoodInvoicePaymentState($invoiceId);
     $blocked[$invoiceId] = paymenthoodHasExistingInvoicePayment($invoiceId);
 }
-expectSame('they stay blocked while the payment is unknown (no answer, another shape), created, pending, authorized, or captured and '
-    . 'not recorded yet; they are open where there is none, and where it failed, was canceled, expired, refunded or its capture is '
-    . 'recorded, under the number version 1 gave it too, at its captured amount (another amount is another capture)',
+expectSame('a payment unknown (no answer, another shape), created, pending, authorized, or captured, ready and not recorded yet is open; '
+    . 'held where it is captured and not recorded, and not ready (refunded in part, of a capture that tells no amount, on hold); ended '
+    . 'where it failed, was canceled or expired, its capture is recorded (under the number version 1 gave it too, at its captured amount: '
+    . 'another amount is another capture, and one of no currency is not taken as recorded), or its dispute was lost on a renewal; '
+    . 'closing where a new order\'s dispute was lost, until its invoice is cancelled; ended for a standalone invoice\'s, the order this '
+    . 'module made for it no checkout\'s',
+    [61 => 'open', 62 => 'open', 63 => 'none', 64 => 'open', 65 => 'open', 66 => 'open', 67 => 'open', 68 => 'ended', 69 => 'ended',
+        70 => 'ended', 71 => 'ended', 72 => 'held', 73 => 'ended', 74 => 'held', 75 => 'held', 76 => 'held', 77 => 'ended', 78 => 'closing',
+        79 => 'ended'], $states);
+expectSame('and the other ways to pay stay blocked for an open, a held or a closing one, open where there is none or it ended',
     [61 => true, 62 => true, 63 => false, 64 => true, 65 => true, 66 => true, 67 => true, 68 => false, 69 => false, 70 => false,
-        71 => false, 72 => false, 73 => false, 74 => true, 75 => true, 76 => true], $blocked);
-// 75: a capture that names no currency is not taken as recorded by a number, as apply() records it not either; 76: a
-// payment recorded on another invoice.
+        71 => false, 72 => true, 73 => false, 74 => true, 75 => true, 76 => true, 77 => false, 78 => true, 79 => false], $blocked);
+// 76: a payment recorded on another invoice.
 $reset([answer(200, ['payments' => [v2Payment('P64', 'failed', ['referenceId' => '64'])]])]);
 expectSame('and PaymentHood is asked once per request: both hooks of the invoice page take the same answer', [true, 'ended', []],
     [paymenthoodHasExistingInvoicePayment(64), paymenthoodInvoicePaymentState(69), $calls]);
@@ -381,6 +405,94 @@ $head = (string) $GLOBALS['paymenthoodTestHooks']['ClientAreaHeadOutput'][0]([])
 expectSame('and on one whose payment is on its way, PaymentHood alone is offered, the other gateways and credit hidden',
     [['gateways' => [['sysname' => 'paymenthood']]], true, true], [$filtered, strpos($head, 'select[name="gateway"]') !== false,
         strpos($head, 'blockCreditApplication = true') !== false]);
+
+// Captured, then refunded in part before WHMCS recorded it, read here alone (its events and the customer's return missed):
+// PaymentHood keeps money of it, and the shop checks it.
+$GLOBALS['paymenthoodTestLocalApi'] = 'paymenthoodFakeApi';
+$GLOBALS['paymenthoodTestAdminNotifications'] = [];
+Capsule::$tables['tblinvoices'][83] = (object) ['id' => 83, 'userid' => 5, 'status' => 'Unpaid', 'paymentmethod' => 'paymenthood',
+    'total' => '10.00', 'notes' => ''];
+$partlyRefunded = v2Payment('P83', 'captured', ['referenceId' => '83', 'capturedAmount' => ['value' => '10.00', 'currency' => 'USD'],
+    'refundedAmount' => ['value' => '4.00', 'currency' => 'USD']]);
+$reset([answer(200, ['payments' => [$partlyRefunded]]), answer(200, $partlyRefunded), answer(200, ['payments' => [$partlyRefunded]])]);
+$_GET = ['id' => '83'];
+$filtered = $GLOBALS['paymenthoodTestHooks']['ClientAreaPageViewInvoice'][0](['invoiceid' => 83] + $gateways);
+$head = (string) $GLOBALS['paymenthoodTestHooks']['ClientAreaHeadOutput'][0]([]);
+$page = PaymentHoodHandler::renderInvoiceUI('83', 'app-live', 'ph_live_K1');
+expectSame('on one whose payment was captured, then refunded in part, and not recorded, no other way to pay is offered, and the page says the payment is with the shop to check',
+    [['gateways' => [['sysname' => 'paymenthood']]], true, true, true, false],
+    [$filtered, strpos($head, 'select[name="gateway"]') !== false, strpos($head, 'we are checking it') !== false,
+        strpos($page, 'we are checking it') !== false, strpos($page, 'id="paymenthood-form"') !== false]);
+expectSame('read here alone, it is applied as its events would apply it, under the invoice\'s lock: noted, and the admins told, once',
+    [true, 1, false], [strpos((string) Capsule::$tables['tblinvoices'][83]->notes, 'PaymentHood payment P83, refunded in part: paid 10.00 USD, refunded 4.00 USD.') !== false,
+        count($GLOBALS['paymenthoodTestAdminNotifications']), PaymentHoodInvoice::needsApplying(83, PaymentHoodV2::view($partlyRefunded))]);
+
+// Its money went back from a new order's invoice still to be paid through PaymentHood, with nothing paid on it: no other
+// way to pay until it is cancelled, which the client area does where nothing else did.
+Capsule::$tables['tblinvoices'][85] = (object) ['id' => 85, 'userid' => 5, 'status' => 'Unpaid', 'paymentmethod' => 'paymenthood',
+    'total' => '10.00', 'notes' => ''];
+Capsule::$tables['tblorders'][85] = (object) ['id' => 85, 'invoiceid' => 85, 'userid' => 5, 'status' => 'Pending', 'paymentmethod' => 'paymenthood'];
+$refundedInFull = v2Payment('P85', 'captured', ['referenceId' => '85', 'capturedAmount' => ['value' => '10.00', 'currency' => 'USD'],
+    'refundedAmount' => ['value' => '10.00', 'currency' => 'USD']]);
+$reset([answer(200, ['payments' => [$refundedInFull]]), answer(200, $refundedInFull)]);
+$_GET = ['id' => '85'];
+$filtered = $GLOBALS['paymenthoodTestHooks']['ClientAreaPageViewInvoice'][0](['invoiceid' => 85] + $gateways);
+expectSame('one whose money went back from a new order\'s invoice offers no other way to pay, and the client area cancels it, with its order',
+    [['gateways' => [['sysname' => 'paymenthood']]], 'Cancelled', 'Cancelled'],
+    [$filtered, Capsule::$tables['tblinvoices'][85]->status, Capsule::$tables['tblorders'][85]->status]);
+
+// A renewal whose payment's dispute was lost: unpaid, and paid another way. The dispute lost has its own notice.
+$reset([answer(200, ['payments' => [v2Payment('P77', 'captured', ['referenceId' => '77'] + $lost)]])]);
+$emailsBefore = count($GLOBALS['paymenthoodTestAdminNotifications']);
+$page = PaymentHoodHandler::renderInvoiceUI('77', 'app-live', 'ph_live_K1');
+expectSame('the page of a renewal whose payment\'s dispute was lost says it can no longer be paid online, and sends the admins no second notice of it',
+    [true, $emailsBefore], [strpos($page, 'can no longer be paid online') !== false, count($GLOBALS['paymenthoodTestAdminNotifications'])]);
+
+// Captured and ready, its events and the customer's return missed: the client area records it, as its event would.
+Capsule::$tables['tblinvoices'][86] = (object) ['id' => 86, 'userid' => 5, 'status' => 'Unpaid', 'paymentmethod' => 'paymenthood',
+    'total' => '10.00', 'notes' => ''];
+Capsule::$tables['tblorders'][86] = (object) ['id' => 86, 'invoiceid' => 86, 'userid' => 5, 'status' => 'Pending', 'paymentmethod' => 'paymenthood'];
+$readyPayment = v2Payment('P86', 'captured', ['referenceId' => '86'] + $ready);
+$reset([answer(200, ['payments' => [$readyPayment]]), answer(200, $readyPayment)]);
+$_GET = ['id' => '86'];
+$GLOBALS['paymenthoodTestHooks']['ClientAreaPageViewInvoice'][0](['invoiceid' => 86] + $gateways);
+expectSame('a payment captured and ready that only the client area read is recorded there, under the invoice\'s lock, and its order accepted',
+    ['Paid', 'Active'], [Capsule::$tables['tblinvoices'][86]->status, Capsule::$tables['tblorders'][86]->status]);
+
+// Recorded there, then an order WHMCS did not accept: the invoice is paid, the client area may not be seen again, and the
+// invoice has left the cron's unpaid scan. The cron's next run accepts the order.
+Capsule::$tables['tblinvoices'][87] = (object) ['id' => 87, 'userid' => 5, 'status' => 'Unpaid', 'paymentmethod' => 'paymenthood',
+    'total' => '10.00', 'notes' => ''];
+Capsule::$tables['tblorders'][87] = (object) ['id' => 87, 'invoiceid' => 87, 'userid' => 5, 'status' => 'Pending', 'paymentmethod' => 'paymenthood'];
+PaymentHoodHandler::saveGatewaySetting(PaymentHoodHandler::RENEWAL_RETRY_SETTING, '{}');
+$readyPayment = v2Payment('P87', 'captured', ['referenceId' => '87'] + $ready);
+$reset([answer(200, ['payments' => [$readyPayment]]), answer(200, $readyPayment)]);
+$_GET = ['id' => '87'];
+$GLOBALS['paymenthoodTestApiFailures'] = ['AcceptOrder' => true];
+$GLOBALS['paymenthoodTestHooks']['ClientAreaPageViewInvoice'][0](['invoiceid' => 87] + $gateways);
+$GLOBALS['paymenthoodTestApiFailures'] = [];
+$afterPage = [Capsule::$tables['tblinvoices'][87]->status, Capsule::$tables['tblorders'][87]->status];
+$reset([answer(200, ['payments' => [$readyPayment]]), answer(200, $readyPayment)]);
+PaymentHoodHandler::$dueRenewals = function (): array {
+    return [];
+};
+PaymentHoodHandler::processUnpaidInvoices();
+PaymentHoodHandler::$dueRenewals = null;
+expectSame('a payment the client area recorded whose order WHMCS did not accept is left to the cron, whose next run accepts the order',
+    [['Paid', 'Pending'], 'Active', '{}'], [$afterPage, Capsule::$tables['tblorders'][87]->status,
+        (string) PaymentHoodHandler::getGatewaySetting(PaymentHoodHandler::RENEWAL_RETRY_SETTING)]);
+$GLOBALS['paymenthoodTestLocalApi'] = null;
+
+// A new order's checkout: the client's latest unpaid PaymentHood invoice, which the checkout falls back to, may be an older one.
+$_SERVER['PHP_SELF'] = '/cart.php';
+$_SESSION = ['invoiceid' => 83];
+$cartHeld = (string) $GLOBALS['paymenthoodTestHooks']['ClientAreaHeadOutput'][0]([]);
+$_SESSION = ['invoiceid' => 82];
+$cartOpen = (string) $GLOBALS['paymenthoodTestHooks']['ClientAreaHeadOutput'][0]([]);
+expectSame('at a checkout, an invoice held for the shop to check locks neither credit nor the gateway choice; one in progress does',
+    [false, true], [strpos($cartHeld, 'blockCreditApplication=true') !== false, strpos($cartOpen, 'blockCreditApplication=true') !== false]);
+$_SESSION = [];
+$_SERVER['PHP_SELF'] = '/viewinvoice.php';
 $_GET = [];
 
 echo "-- the renewal on v2\n";
@@ -417,7 +529,9 @@ expectSame('one that failed is not charged again', ['error', 1], [$renew()['stat
 $reset([answer(200, ['payments' => [v2Payment('06ABQ3Z1M8K2XRWD', 'created')]])]);
 expectSame('nor one whose checkout payment nobody paid', ['error', 1], [$renew()['status'], count($calls)]);
 $reset([answer(200, ['payments' => [v2Payment('06ABQ3Z1RENEWAL1', 'pending')]])]);
-expectSame('one on its way waits for its event', ['status' => 'success', 'paymentId' => '06ABQ3Z1RENEWAL1'], $renew());
+$result = $renew();
+expectSame('one on its way is not charged again, and is taken to apply as its event would be', ['success', '06ABQ3Z1RENEWAL1', 'Pending', 1],
+    [$result['status'], $result['paymentId'] ?? null, $result['payment']['state'] ?? null, count($calls)]);
 
 $reset([answer(200, ['nextPageToken' => null])]);
 expectSame('a lookup answered without its list is unknown, never none: nothing is charged', ['error', 1], [$renew()['status'], count($calls)]);
@@ -743,9 +857,10 @@ $refunds44 = answer(200, [['refundId' => '06ABR44', 'paymentId' => '06ABQ3Z1PAID
     'status' => 'succeeded', 'amount' => ['value' => '10.00', 'currency' => 'USD'], 'createTime' => gmdate('Y-m-d\TH:i:s\Z', time() - 3600)]]);
 $refunded44 = PaymentHoodV2::view($captured44 + ['refundedAmount' => ['value' => '10.00', 'currency' => 'USD']]);
 $GLOBALS['paymenthoodTestLocalApi'] = 'paymenthoodFakeApi';
-$reset([$refunds44]);
+// The payment read again under the invoice's lock, then its refunds.
+$reset([answer(200, $refunded44['raw']), $refunds44]);
 $first = PaymentHoodInvoice::apply(44, 'app-live', $refunded44, PaymentHoodInvoice::SOURCE_EVENT);
-$reset([$refunds44]);
+$reset([answer(200, $refunded44['raw']), $refunds44]);
 $again = PaymentHoodInvoice::apply(44, 'app-live', $refunded44, PaymentHoodInvoice::SOURCE_EVENT);
 $GLOBALS['paymenthoodTestLocalApi'] = null;
 expectSame('and its event, once that answer had its time, marks the invoice Refunded and books the refund, once however often it comes',
