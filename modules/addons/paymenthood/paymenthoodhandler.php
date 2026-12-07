@@ -262,6 +262,17 @@ class PaymentHoodHandler
         return self::consoleAppUrl($appId, 'payments/' . rawurlencode($paymentId));
     }
 
+    /**
+     * The console's page of an app's shop, where its keys are revoked and its events stopped; the console's apps, where
+     * the merchant finds it, when the app or the shop is not known.
+     */
+    public static function consoleShopUrl(string $appId, string $shopId): string
+    {
+        return $appId !== '' && $shopId !== ''
+            ? self::consoleAppUrl($appId, 'shops/' . rawurlencode($shopId))
+            : rtrim(self::paymenthood_ConsoleUrl(), '/') . '/apps';
+    }
+
     /** A page of an app in PaymentHood's console: {console}/apps/{appId}/{page}. */
     private static function consoleAppUrl(string $appId, string $page): string
     {

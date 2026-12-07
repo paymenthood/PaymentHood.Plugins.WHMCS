@@ -26,6 +26,19 @@ class PaymentHoodConnection
     /** Session key of the pending connect. */
     const PENDING_SESSION_KEY = 'paymenthood_pending_connect';
 
+    /** Session key of the warnings kept for the admin: keys and shops' events a connect or a disconnect could not confirm retired or stopped. */
+    const WARNINGS_SESSION_KEY = 'paymenthood_retirement_warnings';
+
+    /**
+     * How long a warning is kept, and shown with a result that has warnings, in seconds. A later request merges its own
+     * into those waiting and erases none: a Disconnect sent twice finds no keys the second time, and its page must still
+     * show the first one's.
+     */
+    const WARNINGS_TTL_SECONDS = 3600;
+
+    /** Seconds each call that ends a shop's events or retires a key may take: four in a row stay within a host's limits. */
+    const RETIRE_TIMEOUT = 10;
+
     /** How long a started connect may take, in seconds. */
     const PENDING_TTL_SECONDS = 900;
 
@@ -430,6 +443,53 @@ class PaymentHoodConnection
         }
     }
 
+    /**
+     * Keeps, in the admin's session, the warnings a connect or a disconnect found, merged into those still waiting:
+     * none is erased by a later request, and each is kept for WARNINGS_TTL_SECONDS. The address only says that there
+     * are warnings, so a link somebody made up can never name an app to warn of.
+     *
+     * @param array<int, array{warning: string, app: string, appId: string, shopId: string}> $found What retireKeys() gave.
+     */
+    public static function keepWarnings(array $found, int $now): void
+    {
+        $kept = [];
+        foreach (array_merge(self::waitingWarnings($now), $found) as $warning) {
+            $entry = ['warning' => $warning['warning'], 'app' => $warning['app'], 'appId' => $warning['appId'],
+                'shopId' => $warning['shopId']];
+            // The same warning found again is kept once, at the time it was last found.
+            $kept[implode('|', $entry)] = $entry + ['at' => $warning['at'] ?? $now];
+        }
+
+        if ($kept === []) {
+            unset($_SESSION[self::WARNINGS_SESSION_KEY]);
+            return;
+        }
+
+        $_SESSION[self::WARNINGS_SESSION_KEY] = array_values($kept);
+    }
+
+    /**
+     * The warnings kept for the admin and not past their time; none for anything else the session holds.
+     *
+     * @return array<int, array{warning: string, app: string, appId: string, shopId: string, at: int}>
+     */
+    public static function waitingWarnings(int $now): array
+    {
+        $stored = $_SESSION[self::WARNINGS_SESSION_KEY] ?? null;
+        $waiting = [];
+        foreach (is_array($stored) ? $stored : [] as $warning) {
+            if (is_array($warning) && in_array($warning['warning'] ?? null, ['key', 'events'], true)
+                && in_array($warning['app'] ?? null, ['live', 'sandbox'], true)
+                && is_string($warning['appId'] ?? null) && is_string($warning['shopId'] ?? null) && is_int($warning['at'] ?? null)
+                && $now - $warning['at'] >= 0 && $now - $warning['at'] <= self::WARNINGS_TTL_SECONDS) {
+                $waiting[] = ['warning' => $warning['warning'], 'app' => $warning['app'], 'appId' => $warning['appId'],
+                    'shopId' => $warning['shopId'], 'at' => $warning['at']];
+            }
+        }
+
+        return $waiting;
+    }
+
     // ── The call to PaymentHood ─────────────────────────────────────────
 
     /**
@@ -504,13 +564,202 @@ class PaymentHoodConnection
     }
 
     /**
+     * The app id, the key and the shop id the store holds of each app, '' where it holds none, read from the database
+     * itself: the snapshot a disconnect makes all its calls with, and what a connect reads, with no call between, before
+     * its own answer replaces it.
+     *
+     * @return array{live: array{appId: string, key: string, shopId: string}, sandbox: array{appId: string, key: string, shopId: string}}
+     * @throws \Throwable When the database refuses: a snapshot that read nothing would retire nothing and clear all.
+     */
+    public static function heldApps(): array
+    {
+        $held = [];
+        foreach (['live' => 'Live', 'sandbox' => 'Sandbox'] as $app => $prefix) {
+            $held[$app] = [
+                'appId' => trim((string) self::readSetting($prefix . 'AppId')),
+                'key' => trim((string) self::readSetting($prefix . 'AppToken')),
+                'shopId' => trim((string) self::readSetting($prefix . 'ShopId')),
+            ];
+        }
+
+        return $held;
+    }
+
+    /** Whether a snapshot holds a key of the merchant API v2, which a disconnect retires, in either slot. */
+    public static function holdsKeys(array $held): bool
+    {
+        foreach ($held as $app) {
+            if (self::keyMode($app['key'] ?? '') !== null) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /** A v2 key's mode, from its own prefix whatever slot it sits in; null for anything else (a version 1 token). */
+    public static function keyMode(string $key): ?string
+    {
+        foreach (['live' => 'ph_live_', 'sandbox' => 'ph_sandbox_'] as $mode => $prefix) {
+            if (strncmp($key, $prefix, strlen($prefix)) === 0 && strlen($key) > strlen($prefix) && self::isBearerToken($key)) {
+                return $mode;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Ends each held app's shop's event subscription and then has the app's key retire itself at PaymentHood, the live
+     * slot's, then the sandbox slot's, so that a key the store no longer holds is no key at PaymentHood either, and no
+     * event is sent on to a callback that now refuses it: at a disconnect, and at a connect for the keys its connection
+     * replaces. Every key's form and mode is read before any call: a v2 key is retired whatever slot it sits in, by its
+     * own mode, and a version 1 token, kept by a connection of a version before 1.5.0, is never sent. Each step gets a
+     * line in the module log, with the app id, the status and a reason of this plugin's own, never anything of an answer.
+     *
+     * @param array $held What heldApps() gave.
+     * @param array|null $replacedBy At a connect, the connection that replaces the held one (parseConnection()): a shop it
+     *                               subscribes again is not ended, as its new subscription replaces the old one and an
+     *                               end would drop the events in between, and a key it stores is never retired.
+     * @param callable|null $send Replaces the HTTP calls in the plain-PHP checks.
+     * @return array<int, array{warning: string, app: string, appId: string, shopId: string}> What could not be confirmed:
+     *         a shop's events not stopped ('events') and a key not retired ('key'), the app named by its key's mode.
+     */
+    public static function retireKeys(int $adminId, array $held, ?array $replacedBy = null, ?callable $send = null): array
+    {
+        // The log says which action retired the keys: disconnect_key_retirement, connect_key_retirement, and so on.
+        $during = $replacedBy === null ? 'disconnect' : 'connect';
+
+        $keys = [];
+        foreach (['live', 'sandbox'] as $slot) {
+            $appId = $held[$slot]['appId'] ?? '';
+            $key = $held[$slot]['key'] ?? '';
+            if ($appId === '' && $key === '') {
+                continue;
+            }
+
+            $mode = self::keyMode($key);
+            $request = ['adminId' => $adminId, 'app' => $mode ?? $slot, 'appId' => $appId, 'shopId' => $held[$slot]['shopId'] ?? ''];
+            if ($mode === null) {
+                PaymentHoodHandler::safeLogModuleCall($during . '_key_retirement', $request,
+                    ['result' => 'not_sent', 'reason' => 'not_a_v2_key']);
+                continue;
+            }
+
+            $keys[] = ['request' => $request, 'key' => $key, 'replacement' => $replacedBy[$mode] ?? null];
+        }
+
+        $warnings = [];
+        foreach ($keys as $step) {
+            $request = $step['request'];
+            $new = $step['replacement'];
+            // The warning's link goes to the shop's page where both ids are of the form PaymentHood gives them.
+            $warning = [
+                'app' => $request['app'],
+                'appId' => self::isAppId($request['appId']) ? $request['appId'] : '',
+                'shopId' => self::isProjectId($request['shopId']) ? $request['shopId'] : '',
+            ];
+
+            // Ended while the key can still end it, and whatever comes of it the key is retired after.
+            if ($new !== null && strcasecmp($new['appId'], $request['appId']) === 0 && strcasecmp($new['shopId'], $request['shopId']) === 0) {
+                PaymentHoodHandler::safeLogModuleCall($during . '_event_subscription_end', $request,
+                    ['result' => 'not_sent', 'reason' => 'same_shop']);
+            } elseif (!self::endEventSubscription($during . '_event_subscription_end', $request, $step['key'], $send)) {
+                $warnings[] = ['warning' => 'events'] + $warning;
+            }
+
+            if ($new !== null && $new['token'] === $step['key']) {
+                PaymentHoodHandler::safeLogModuleCall($during . '_key_retirement', $request,
+                    ['result' => 'not_sent', 'reason' => 'key_kept']);
+                continue;
+            }
+
+            $httpCode = self::retireKey($step['key'], $send);
+            if ($httpCode === 204) {
+                PaymentHoodHandler::safeLogModuleCall($during . '_key_retirement', $request,
+                    ['result' => 'retired', 'httpCode' => $httpCode]);
+                continue;
+            }
+
+            PaymentHoodHandler::safeLogModuleCall($during . '_key_retirement', $request,
+                ['result' => 'not_retired', 'httpCode' => $httpCode, 'reason' => self::failureReason($httpCode)]);
+            $warnings[] = ['warning' => 'key'] + $warning;
+        }
+
+        return $warnings;
+    }
+
+    /**
+     * Retires a shop's key at PaymentHood with the key itself: DELETE /api/shop-keys/current. PaymentHood answers 204 for a
+     * key it retired now or before, and only that counts: anything else, no answer among them, leaves the store unable to
+     * tell, as a lost answer may follow a key retired.
+     *
+     * @param callable|null $send Replaces the HTTP call in the plain-PHP checks.
+     * @return int PaymentHood's status; 0 where it did not answer.
+     */
+    public static function retireKey(string $key, ?callable $send = null): int
+    {
+        return self::send($send, 'DELETE', PaymentHoodHandler::paymenthood_getPaymentAppBaseUrl() . '/shop-keys/current', [
+            'Authorization: Bearer ' . $key,
+            'Accept: application/json',
+        ], '', self::RETIRE_TIMEOUT)['httpCode'];
+    }
+
+    /**
+     * Ends a shop's event subscription with its app's key, as subscribeEvents() made it, with no address: PUT
+     * /api/apps/{appId}/shops/{shopId}/event-subscription with {"url":null}. Only a 200 confirms it; a shop whose app or
+     * shop id is not known is not asked.
+     *
+     * @param string $action The module log's action for it.
+     * @param array{adminId: int, app: string, appId: string, shopId: string} $request The app, as its log line names it.
+     * @param callable|null $send Replaces the HTTP call in the plain-PHP checks.
+     */
+    private static function endEventSubscription(string $action, array $request, string $key, ?callable $send): bool
+    {
+        $unknown = !self::isAppId($request['appId']) ? 'no_app_id' : (!self::isProjectId($request['shopId']) ? 'no_shop_id' : '');
+        if ($unknown !== '') {
+            PaymentHoodHandler::safeLogModuleCall($action, $request, ['result' => 'not_sent', 'reason' => $unknown]);
+            return false;
+        }
+
+        $url = PaymentHoodHandler::paymenthood_getPaymentAppBaseUrl() . '/apps/' . rawurlencode($request['appId']) . '/shops/'
+            . rawurlencode($request['shopId']) . '/event-subscription';
+        $httpCode = self::send($send, 'PUT', $url, [
+            'Authorization: Bearer ' . $key,
+            'Content-Type: application/json',
+            'Accept: application/json',
+        ], (string) json_encode(['url' => null]), self::RETIRE_TIMEOUT)['httpCode'];
+
+        $ended = $httpCode === 200;
+        PaymentHoodHandler::safeLogModuleCall($action, $request, $ended
+            ? ['result' => 'ended', 'httpCode' => $httpCode]
+            : ['result' => 'not_ended', 'httpCode' => $httpCode, 'reason' => self::failureReason($httpCode)]);
+
+        return $ended;
+    }
+
+    /**
+     * Why a call did not do what it was for, in this plugin's own words: nothing of PaymentHood's answer, nor of the
+     * transport's error, reaches the log, as either may quote what was sent.
+     */
+    private static function failureReason(int $httpCode): string
+    {
+        if ($httpCode === 0) {
+            return 'unreachable';
+        }
+
+        return $httpCode === 401 || $httpCode === 403 ? 'refused' : 'unexpected_status';
+    }
+
+    /**
      * @return array{httpCode: int, body: string, error: string}
      */
-    private static function send(?callable $send, string $method, string $url, array $headers, string $body): array
+    private static function send(?callable $send, string $method, string $url, array $headers, string $body,
+        int $timeout = PaymentHoodV2::TIMEOUT): array
     {
         $reply = $send !== null
-            ? $send($method, $url, $headers, $body)
-            : self::sendWithCurl($method, $url, $headers, $body);
+            ? $send($method, $url, $headers, $body, $timeout)
+            : self::sendWithCurl($method, $url, $headers, $body, $timeout);
 
         return [
             'httpCode' => isset($reply['httpCode']) ? (int) $reply['httpCode'] : 0,
@@ -519,18 +768,32 @@ class PaymentHoodConnection
         ];
     }
 
-    private static function sendWithCurl(string $method, string $url, array $headers, string $body): array
+    /**
+     * What cURL is given for a call: no redirect followed, as each call carries a key or a code, and its time limit
+     * (connecting takes at most PaymentHoodV2's 10 seconds of it). A call without a body sends none, where cURL would
+     * send an empty form.
+     */
+    public static function curlOptions(string $method, array $headers, string $body, int $timeout = PaymentHoodV2::TIMEOUT): array
     {
-        $ch = curl_init($url);
-        curl_setopt_array($ch, [
+        $options = [
             CURLOPT_RETURNTRANSFER => true,
             CURLOPT_CUSTOMREQUEST => $method,
-            CURLOPT_POSTFIELDS => $body,
             CURLOPT_HTTPHEADER => $headers,
             CURLOPT_FOLLOWLOCATION => false,
-            CURLOPT_CONNECTTIMEOUT => 10,
-            CURLOPT_TIMEOUT => 30,
-        ]);
+            CURLOPT_CONNECTTIMEOUT => min(PaymentHoodV2::CONNECT_TIMEOUT, $timeout),
+            CURLOPT_TIMEOUT => $timeout,
+        ];
+        if ($body !== '') {
+            $options[CURLOPT_POSTFIELDS] = $body;
+        }
+
+        return $options;
+    }
+
+    private static function sendWithCurl(string $method, string $url, array $headers, string $body, int $timeout): array
+    {
+        $ch = curl_init($url);
+        curl_setopt_array($ch, self::curlOptions($method, $headers, $body, $timeout));
         $response = curl_exec($ch);
         $httpCode = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
         $error = curl_error($ch);
@@ -615,17 +878,32 @@ class PaymentHoodConnection
      * secrets and the webhook token, in one database transaction. The gateway then takes no payments until a new
      * connect. The sandbox setting stays as it is.
      *
+     * @param array|null $snapshot What heldApps() gave when the disconnect began: the connection is removed only while
+     *                             it is still that one (its app ids and keys, read again here from the database). A
+     *                             connect stored since then is an admin's newer connection, and it stays.
+     * @return bool Whether it was removed; false where a newer connection was kept.
      * @throws \Throwable When the database refuses; the transaction is undone.
      */
-    public static function clearConnection(): void
+    public static function clearConnection(?array $snapshot = null): bool
     {
-        Capsule::connection()->transaction(function () {
+        return Capsule::connection()->transaction(function () use ($snapshot) {
+            if ($snapshot !== null) {
+                $now = self::heldApps();
+                foreach (['live', 'sandbox'] as $app) {
+                    if ($now[$app]['appId'] !== ($snapshot[$app]['appId'] ?? '') || $now[$app]['key'] !== ($snapshot[$app]['key'] ?? '')) {
+                        return false;
+                    }
+                }
+            }
+
             // Only a shop that was connected has the row; making it here would pass a never-connected shop off as one
             // at its first connect.
             if (self::readSetting('activated') !== null) {
                 self::writeSetting('activated', '0');
             }
             self::deleteConnectionSettings();
+
+            return true;
         });
     }
 

@@ -102,9 +102,24 @@ final class FakePaymentHood
     /** @var array[] What the session held as the pending connect while .../connections was being called. */
     public $pendingDuringConnect = [];
 
-    public function __invoke(string $method, string $url, array $headers, string $body): array
+    /** @var array<string, array> Answers to DELETE .../shop-keys/current, by the key it carries; 204 when not named. */
+    public $keyReplies = [];
+
+    /** @var callable|null Run at each call, given its method and its key: what happens elsewhere while the call is on its way. */
+    public $onCall = null;
+
+    public function __invoke(string $method, string $url, array $headers, string $body, int $timeout = 0): array
     {
-        $this->requests[] = ['method' => $method, 'url' => $url, 'headers' => $headers, 'body' => $body];
+        // The live key stored while the call is made: whether a connect called before or after storing its answer.
+        $this->requests[] = ['method' => $method, 'url' => $url, 'headers' => $headers, 'body' => $body,
+            'storedLiveKey' => Capsule::setting('LiveAppToken'), 'timeout' => $timeout];
+        if ($this->onCall !== null) {
+            ($this->onCall)($method, $this->bearer($headers));
+        }
+
+        if (substr($url, -18) === '/shop-keys/current') {
+            return $this->keyReplies[$this->bearer($headers)] ?? ['httpCode' => 204, 'body' => '', 'error' => ''];
+        }
 
         if (substr($url, -12) === '/connections') {
             $sessionFile = rtrim(session_save_path(), '/\\') . '/sess_' . session_id();
@@ -143,6 +158,112 @@ final class FakePaymentHood
         }
         return null;
     }
+
+    /** The key each call (of this method, where one is named) carried as its Bearer token, in the order of the calls. */
+    public function keysSent(string $method = ''): array
+    {
+        $calls = array_filter($this->requests, function ($made) use ($method) { return $method === '' || $made['method'] === $method; });
+        return array_values(array_map(function ($made) { return $this->bearer($made['headers']); }, $calls));
+    }
+
+    /** Each call as [its method, its key], in the order of the calls. */
+    public function methodsAndKeys(): array
+    {
+        return array_map(function ($made) { return [$made['method'], $this->bearer($made['headers'])]; }, $this->requests);
+    }
+
+    /** The seconds each call was given, in the order of the calls. */
+    public function timeouts(): array
+    {
+        return array_column($this->requests, 'timeout');
+    }
+
+    /** Each call as [its method, its address, its key, the live key stored as it was made], in the order of the calls. */
+    public function calls(): array
+    {
+        return array_map(function ($made) {
+            return [$made['method'], $made['url'], $this->bearer($made['headers']), $made['storedLiveKey']];
+        }, $this->requests);
+    }
+
+    private function bearer(array $headers): string
+    {
+        foreach ($headers as $header) {
+            if (strncmp($header, 'Authorization: Bearer ', 22) === 0) {
+                return substr($header, 22);
+            }
+        }
+        return '';
+    }
+}
+
+/** The lines the disconnects since this entry of the module log wrote of each app's key, request and answer together. */
+function retirements(int $from): array
+{
+    return logLines('disconnect_key_retirement', $from);
+}
+
+/** The lines the disconnects since this entry wrote of each shop's event subscription, request and answer together. */
+function subscriptionEnds(int $from): array
+{
+    return logLines('disconnect_event_subscription_end', $from);
+}
+
+function logLines(string $action, int $from): array
+{
+    $lines = [];
+    foreach (array_slice($GLOBALS['paymenthoodTestLog'], $from) as $entry) {
+        if ($entry['action'] === $action) {
+            $lines[] = array_merge($entry['request'], $entry['response']);
+        }
+    }
+    return $lines;
+}
+
+/**
+ * The warnings a page shows of keys and events a connect or a disconnect could not confirm retired or stopped, in the
+ * page's order, each as [key or events, its app, its words, where its link goes (null for none)].
+ */
+function warnings(string $page): array
+{
+    preg_match_all('~<div[^>]*data-testid="paymenthood-(key-not-retired|events-not-stopped)-(live|sandbox)"[^>]*>(.*?)</div>~s', $page,
+        $matches, PREG_SET_ORDER);
+    $warnings = [];
+    foreach ($matches as [, $kind, $app, $inner]) {
+        $warnings[] = [
+            $kind === 'key-not-retired' ? 'key' : 'events',
+            $app,
+            html_entity_decode(strip_tags($inner), ENT_QUOTES, 'UTF-8'),
+            preg_match('~href="([^"]*)"~', $inner, $link) === 1 ? html_entity_decode($link[1], ENT_QUOTES, 'UTF-8') : null,
+        ];
+    }
+    return $warnings;
+}
+
+/** An hour and a second later: the warnings kept for the admin are past their time. */
+function ageWarnings(): void
+{
+    $key = defined('PaymentHoodConnection::WARNINGS_SESSION_KEY') ? PaymentHoodConnection::WARNINGS_SESSION_KEY : '';
+    if ($key === '' || !isset($_SESSION[$key]) || !is_array($_SESSION[$key])) {
+        return;
+    }
+    foreach ($_SESSION[$key] as $i => $warning) {
+        $_SESSION[$key][$i]['at'] = (int) ($warning['at'] ?? 0) - PaymentHoodConnection::WARNINGS_TTL_SECONDS - 1;
+    }
+}
+
+/** The warning of a shop whose events a connect or a disconnect could not confirm stopped, in the words all PaymentHood plugins use. */
+function eventsWarning(string $app): string
+{
+    return "PaymentHood could not confirm that the store's events of the $app app were stopped, so it may still send them; "
+        . "stop them in the PaymentHood console, on its shop's page.";
+}
+
+/** The warning of a key a connect or a disconnect could not confirm retired, in the words all PaymentHood plugins use. */
+function keyWarning(string $app): string
+{
+    return "PaymentHood could not confirm that the store's key of the $app app was retired; if it is still active, revoke it "
+        . "in the PaymentHood console, on its shop's page.";
 }
 
 /** Starts a connect as the admin; gives the action's result and the pending connect it left in the session. */
@@ -619,6 +740,7 @@ expectSame('an answer of another project that lacks its live app connects nothin
     paymenthoodconnect_callback($admin, $paymentHood));
 expectSame('and the project that was connected stays as it was, whole', $connectedToA, Capsule::settings());
 expectSame('and no app is told anything', 0, $paymentHood->count('/apps/'));
+expectSame('and the connected project\'s keys are not retired', 0, $paymentHood->count('/shop-keys/'));
 
 $pending = startConnect($admin)['pending'];
 $paymentHood->connectReply = ['httpCode' => 200, 'body' => connectionAnswer($projectB, 'Other shop', 'b'), 'error' => ''];
@@ -627,7 +749,17 @@ callbackRequest($pending['state'], ['projectId' => $projectB, 'authorizationCode
 expectSame('a database that fails halfway stores nothing', ['notice' => 'store_failed'], paymenthoodconnect_callback($admin, $paymentHood));
 expectSame('and the project that was connected stays as it was, whole', $connectedToA, Capsule::settings());
 expectSame('and no app is told anything', 0, $paymentHood->count('/apps/'));
+expectSame('and the keys of the project that stays connected are not retired: it goes on taking payments with them', 0,
+    $paymentHood->count('/shop-keys/'));
 Capsule::$failOnSetting = null;
+
+$paymentHood = new FakePaymentHood();
+$pending = startConnect($admin)['pending'];
+$paymentHood->connectReply = ['httpCode' => 403, 'body' => '{"typeName":"UnauthorizedAccessException"}', 'error' => ''];
+callbackRequest($pending['state'], ['projectId' => $projectB, 'authorizationCode' => $code]);
+expectSame('a connect whose exchange is refused ends no shop\'s events and retires no key: the project connected stays as it was',
+    [['notice' => 'code_refused'], [['POST', $code]], $connectedToA],
+    [paymenthoodconnect_callback($admin, $paymentHood), $paymentHood->methodsAndKeys(), Capsule::settings()]);
 
 echo "-- a connect to another project\n";
 
@@ -639,8 +771,31 @@ $paymentHood->appReplies['app-b'] = ['httpCode' => 500, 'error' => '',
 $pending = startConnect($admin)['pending'];
 $paymentHood->connectReply = ['httpCode' => 200, 'body' => connectionAnswer($projectB, 'Other shop', 'b'), 'error' => ''];
 callbackRequest($pending['state'], ['projectId' => $projectB, 'authorizationCode' => $code]);
+$logFrom = count($GLOBALS['paymenthoodTestLog']);
 expectSame('it connects, and says which app\'s shop could not be subscribed to its events', ['notice' => 'connected_events_failed_live'],
     paymenthoodconnect_callback($admin, $paymentHood));
+
+$api = 'https://console-api.paymenthood.com/api';
+expectSame('the first project\'s shops\' events are ended and its keys retired, each with its own old key, once the second project is stored and before its shops are subscribed', [
+    ['POST', "$api/projects/$projectB/connections", $code, 'ph_live_KEY.a'],
+    ['PUT', "$api/apps/app-a/shops/" . shopId('live', 'a') . '/event-subscription', 'ph_live_KEY.a', 'ph_live_KEY.b'],
+    ['DELETE', "$api/shop-keys/current", 'ph_live_KEY.a', 'ph_live_KEY.b'],
+    ['PUT', "$api/apps/app-a_sandbox/shops/" . shopId('sandbox', 'a') . '/event-subscription', 'ph_sandbox_KEY.a', 'ph_live_KEY.b'],
+    ['DELETE', "$api/shop-keys/current", 'ph_sandbox_KEY.a', 'ph_live_KEY.b'],
+    ['PUT', "$api/apps/app-b/shops/" . shopId('live', 'b') . '/event-subscription', 'ph_live_KEY.b', 'ph_live_KEY.b'],
+    ['PUT', "$api/apps/app-b_sandbox/shops/" . shopId('sandbox', 'b') . '/event-subscription', 'ph_sandbox_KEY.b', 'ph_live_KEY.b'],
+], $paymentHood->calls());
+expectSame('the old keys\' calls give up after 10 seconds; the exchange and the subscriptions keep their 30', [30, 10, 10, 10, 10, 30, 30],
+    $paymentHood->timeouts());
+expectSame('each old shop\'s events are ended with no address', ['{"url":null}', '{"url":null}'],
+    array_values(array_map(function ($made) { return $made['body']; },
+        array_filter($paymentHood->requests, function ($made) { return strpos($made['url'], '/apps/app-a') !== false; }))));
+expectSame('the module log has a line for each old app, with its app id and shop: its shop\'s events ended, its key retired', [
+    [['adminId' => $admin, 'app' => 'live', 'appId' => 'app-a', 'shopId' => shopId('live', 'a'), 'result' => 'ended', 'httpCode' => 200],
+        ['adminId' => $admin, 'app' => 'sandbox', 'appId' => 'app-a_sandbox', 'shopId' => shopId('sandbox', 'a'), 'result' => 'ended', 'httpCode' => 200]],
+    [['adminId' => $admin, 'app' => 'live', 'appId' => 'app-a', 'shopId' => shopId('live', 'a'), 'result' => 'retired', 'httpCode' => 204],
+        ['adminId' => $admin, 'app' => 'sandbox', 'appId' => 'app-a_sandbox', 'shopId' => shopId('sandbox', 'a'), 'result' => 'retired', 'httpCode' => 204]],
+], [logLines('connect_event_subscription_end', $logFrom), logLines('connect_key_retirement', $logFrom)]);
 
 $webhookTokenB = (string) Capsule::setting('webhookToken');
 $secrets[] = $webhookTokenB;
@@ -649,7 +804,7 @@ $sentOldToken = false;
 foreach ($paymentHood->requests as $made) {
     $sentOldToken = $sentOldToken || strpos($made['body'], $webhookTokenA) !== false;
 }
-expectTrue('the first project\'s webhook token is sent to no app of the second', !$sentOldToken && $paymentHood->count('/apps/') === 2);
+expectTrue('the first project\'s webhook token is sent to no app of the second', !$sentOldToken && $paymentHood->count('/apps/app-b') === 2);
 expectSame('nothing of the first project is left beside the second', sorted([
     'LiveAppId' => 'app-b',
     'LiveAppToken' => 'ph_live_KEY.b',
@@ -679,6 +834,35 @@ expectSame('it connects', ['notice' => 'connected'], paymenthoodconnect_callback
 expectSame('the webhook token its apps already know is kept', $webhookTokenB, Capsule::setting('webhookToken'));
 expectSame('a rotated signing secret is fetched', 'whsec_live_b_rotated', Capsule::setting('LiveWebhookSigningSecret'));
 expectSame('the mode stays', '', Capsule::setting('IsSandboxActivated'));
+
+echo "-- a connect to the same shops again, with new keys\n";
+
+$paymentHood = new FakePaymentHood();
+$pending = startConnect($admin)['pending'];
+$newKeys = json_decode(connectionAnswer($projectB, 'Other shop', 'b'), true);
+$newKeys['apps'][0]['authorizationCode'] = 'ph_live_KEY.b2';
+$newKeys['apps'][1]['authorizationCode'] = 'ph_sandbox_KEY.b2';
+array_push($secrets, 'ph_live_KEY.b2', 'ph_sandbox_KEY.b2');
+$paymentHood->connectReply = ['httpCode' => 200, 'body' => json_encode($newKeys), 'error' => ''];
+callbackRequest($pending['state'], ['projectId' => $projectB, 'authorizationCode' => $code]);
+$logFrom = count($GLOBALS['paymenthoodTestLog']);
+expectSame('it connects', ['notice' => 'connected'], paymenthoodconnect_callback($admin, $paymentHood));
+expectSame('the old keys are retired, and the same shops\' events are not ended: their subscriptions are set again, with the new keys', [
+    ['POST', $code], ['DELETE', 'ph_live_KEY.b'], ['DELETE', 'ph_sandbox_KEY.b'], ['PUT', 'ph_live_KEY.b2'], ['PUT', 'ph_sandbox_KEY.b2'],
+], $paymentHood->methodsAndKeys());
+expectSame('the module log says why no shop\'s events were ended', [['not_sent', 'same_shop'], ['not_sent', 'same_shop']],
+    array_map(function ($line) { return [$line['result'], $line['reason'] ?? null]; }, logLines('connect_event_subscription_end', $logFrom)));
+expectSame('and the new keys are stored', ['ph_live_KEY.b2', 'ph_sandbox_KEY.b2'],
+    [Capsule::setting('LiveAppToken'), Capsule::setting('SandboxAppToken')]);
+
+$paymentHood = new FakePaymentHood();
+$pending = startConnect($admin)['pending'];
+$paymentHood->connectReply = ['httpCode' => 200, 'body' => json_encode($newKeys), 'error' => ''];
+callbackRequest($pending['state'], ['projectId' => $projectB, 'authorizationCode' => $code]);
+$logFrom = count($GLOBALS['paymenthoodTestLog']);
+expectSame('a connect answered with the keys the store holds retires none of them', [['notice' => 'connected'], 0, ['key_kept', 'key_kept']],
+    [paymenthoodconnect_callback($admin, $paymentHood), $paymentHood->count('/shop-keys/'),
+        array_map(function ($line) { return $line['reason'] ?? null; }, logLines('connect_key_retirement', $logFrom))]);
 
 echo "-- a subscription refused at the connect\n";
 
@@ -710,13 +894,45 @@ PaymentHoodHandler::clearAppInactiveState();
 echo "-- disconnect\n";
 
 $connectedToB = Capsule::settings();
+$paymentHood = new FakePaymentHood();
 request('POST', [], ['paymenthood_action' => 'disconnect']);
-expectSame('without WHMCS\'s token it is refused', ['notice' => 'invalid_token'], paymenthoodconnect_disconnect($admin));
+expectSame('without WHMCS\'s token it is refused', ['notice' => 'invalid_token'], paymenthoodconnect_disconnect($admin, $paymentHood));
 expectSame('and removes nothing', $connectedToB, Capsule::settings());
+expectSame('and retires no key at PaymentHood', [], $paymentHood->requests);
 
 startConnect($admin);
+$logFrom = count($GLOBALS['paymenthoodTestLog']);
 request('POST', [], ['paymenthood_action' => 'disconnect', 'token' => $csrf]);
-expectSame('with it, the shop is disconnected', ['notice' => 'disconnected'], paymenthoodconnect_disconnect($admin));
+expectSame('with it, the shop is disconnected', ['notice' => 'disconnected'], paymenthoodconnect_disconnect($admin, $paymentHood));
+$madeAs = function (string $method) use ($paymentHood): array {
+    $made = array_filter($paymentHood->requests, function ($made) use ($method) { return $made['method'] === $method; });
+    return array_values(array_map(function ($made) { return [$made['method'], $made['url'], $made['headers'], $made['body']]; }, $made));
+};
+$endCall = function (string $appId, string $shopId, string $key): array {
+    return ['PUT', "https://console-api.paymenthood.com/api/apps/$appId/shops/$shopId/event-subscription",
+        ['Authorization: Bearer ' . $key, 'Content-Type: application/json', 'Accept: application/json'], '{"url":null}'];
+};
+$retireCall = function (string $key): array {
+    return ['DELETE', 'https://console-api.paymenthood.com/api/shop-keys/current', ['Authorization: Bearer ' . $key, 'Accept: application/json'], ''];
+};
+expectSame('each shop\'s event subscription is ended with its app\'s key: PUT /api/apps/{appId}/shops/{shopId}/event-subscription with {"url":null}',
+    [$endCall('app-b', shopId('live', 'b'), 'ph_live_KEY.b'), $endCall('app-b_sandbox', shopId('sandbox', 'b'), 'ph_sandbox_KEY.b')],
+    $madeAs('PUT'));
+expectSame('each app\'s key retires itself at PaymentHood: DELETE /api/shop-keys/current with that key as its Bearer token and no body',
+    [$retireCall('ph_live_KEY.b'), $retireCall('ph_sandbox_KEY.b')], $madeAs('DELETE'));
+expectSame('an app\'s subscription is ended before its key is retired, the live app first, and nothing else is asked',
+    [['PUT', 'ph_live_KEY.b'], ['DELETE', 'ph_live_KEY.b'], ['PUT', 'ph_sandbox_KEY.b'], ['DELETE', 'ph_sandbox_KEY.b']],
+    $paymentHood->methodsAndKeys());
+expectSame('each of these calls gives up after 10 seconds, so the four stay within what a host gives a request', [10, 10, 10, 10],
+    $paymentHood->timeouts());
+expectSame('each shop has its line in the module log: its app id and shop, and that its subscription is ended', [
+    ['adminId' => $admin, 'app' => 'live', 'appId' => 'app-b', 'shopId' => shopId('live', 'b'), 'result' => 'ended', 'httpCode' => 200],
+    ['adminId' => $admin, 'app' => 'sandbox', 'appId' => 'app-b_sandbox', 'shopId' => shopId('sandbox', 'b'), 'result' => 'ended', 'httpCode' => 200],
+], subscriptionEnds($logFrom));
+expectSame('each app has its line in the module log: its app id and shop, and that its key is retired', [
+    ['adminId' => $admin, 'app' => 'live', 'appId' => 'app-b', 'shopId' => shopId('live', 'b'), 'result' => 'retired', 'httpCode' => 204],
+    ['adminId' => $admin, 'app' => 'sandbox', 'appId' => 'app-b_sandbox', 'shopId' => shopId('sandbox', 'b'), 'result' => 'retired', 'httpCode' => 204],
+], retirements($logFrom));
 expectSame('the project, the apps, the keys, the signing secrets and the webhook token are gone', [],
     array_intersect_key(Capsule::settings(), $connectionSettings));
 expectSame('the shop is no longer connected, and its mode is as it was', ['0', ''],
@@ -729,6 +945,10 @@ expectSame('and no signing secret', ['', ''], array_column(PaymentHoodV2::connec
 $disconnectedPage = page(['paymenthood_notice' => 'connected']);
 expectTrue('the page says that nothing is connected, whatever notice a link names',
     strpos($disconnectedPage, 'data-testid="paymenthood-not-connected"') !== false && strpos($disconnectedPage, 'paymenthood-notice') === false);
+$retiredPage = page(['paymenthood_notice' => 'disconnected']);
+expectSame('both keys retired, the page says the shop is disconnected, as it always did, and warns of nothing', [true, []],
+    [strpos($retiredPage, 'Disconnected. PaymentHood takes no payments until this WHMCS is connected again.') !== false,
+        warnings($retiredPage)]);
 
 echo "-- a connect after a disconnect\n";
 
@@ -741,6 +961,364 @@ $webhookTokenAfter = (string) Capsule::setting('webhookToken');
 $secrets[] = $webhookTokenAfter;
 expectTrue('with a new webhook token, as the old one went with the disconnect', $webhookTokenAfter !== $webhookTokenB);
 expectSame('a shop that was connected before keeps the mode it had', '', Capsule::setting('IsSandboxActivated'));
+
+echo "-- a disconnect whose key PaymentHood does not retire\n";
+
+/** Connects the shop to project B again, as an admin does after a disconnect. */
+function connectToB(): void
+{
+    global $admin, $code, $projectB, $secrets;
+
+    $paymentHood = new FakePaymentHood();
+    $pending = startConnect($admin)['pending'];
+    $paymentHood->connectReply = ['httpCode' => 200, 'body' => connectionAnswer($projectB, 'Other shop', 'b'), 'error' => ''];
+    callbackRequest($pending['state'], ['projectId' => $projectB, 'authorizationCode' => $code]);
+    expectSame('(the shop is connected again)', ['notice' => 'connected'], paymenthoodconnect_callback($admin, $paymentHood));
+    $secrets[] = (string) Capsule::setting('webhookToken');
+}
+
+// Nothing of an answer's body, nor of the transport's error, may reach the log or the page.
+$answerBody = 'ANSWER.' . bin2hex(random_bytes(8));
+$secrets[] = $answerBody;
+$unreachable = 'Could not resolve host: console-api.paymenthood.com';
+$shopPage = function (string $app): string {
+    return 'https://console.paymenthood.com/apps/' . ($app === 'live' ? 'app-b' : 'app-b_sandbox') . '/shops/' . shopId($app, 'b');
+};
+$warningPages = '';
+$cases = [
+    // [the app whose key is not retired, PaymentHood's answer, what its log line says of it]
+    'PaymentHood is unreachable' => ['sandbox', ['httpCode' => 0, 'body' => '', 'error' => $unreachable],
+        ['httpCode' => 0, 'reason' => 'unreachable']],
+    'PaymentHood answers 500' => ['live', ['httpCode' => 500, 'body' => '<html><body>' . $answerBody . '</body></html>', 'error' => ''],
+        ['httpCode' => 500, 'reason' => 'unexpected_status']],
+    'PaymentHood answers 401' => ['sandbox', ['httpCode' => 401, 'error' => '',
+        'body' => '{"typeName":"AuthenticationException","typeFullName":"System.Security.Authentication.AuthenticationException","message":"' . $answerBody . '"}'],
+        ['httpCode' => 401, 'reason' => 'refused']],
+];
+foreach ($cases as $case => [$app, $reply, $logged]) {
+    ageWarnings();
+    $other = $app === 'live' ? 'sandbox' : 'live';
+    $paymentHood = new FakePaymentHood();
+    $paymentHood->keyReplies[appKey($app, 'b')] = $reply;
+    $logFrom = count($GLOBALS['paymenthoodTestLog']);
+    request('POST', [], ['paymenthood_action' => 'disconnect', 'token' => $csrf]);
+    expectSame("$case for the $app key: the shop is disconnected all the same, and told that a key was not retired",
+        ['notice' => 'disconnected', 'warnings' => true], paymenthoodconnect_disconnect($admin, $paymentHood));
+    expectSame("$case for the $app key: the connection is gone all the same", [[], '0'],
+        [array_intersect_key(Capsule::settings(), $connectionSettings), Capsule::setting('activated')]);
+    expectSame("$case for the $app key: each key was sent once, the live one first", [appKey('live', 'b'), appKey('sandbox', 'b')],
+        $paymentHood->keysSent('DELETE'));
+    expectSame("$case for the $app key: the module log names the app not retired, with the status and a reason of the plugin's own, and the other retired", sorted([
+        $other => ['adminId' => $admin, 'app' => $other, 'appId' => $other === 'live' ? 'app-b' : 'app-b_sandbox',
+            'shopId' => shopId($other, 'b'), 'result' => 'retired', 'httpCode' => 204],
+        $app => array_merge(['adminId' => $admin, 'app' => $app, 'appId' => $app === 'live' ? 'app-b' : 'app-b_sandbox',
+            'shopId' => shopId($app, 'b'), 'result' => 'not_retired'], $logged),
+    ]), sorted(array_column(retirements($logFrom), null, 'app')));
+
+    $warningPage = page(['paymenthood_notice' => 'disconnected', 'paymenthood_warnings' => '1']);
+    $warningPages .= $warningPage;
+    expectSame("$case for the $app key: the page says the shop is disconnected, and warns of that app's key alone, linked to its shop's page",
+        [true, [['key', $app, keyWarning(ucfirst($app)), $shopPage($app)]]],
+        [strpos($warningPage, 'Disconnected. PaymentHood takes no payments until this WHMCS is connected again.') !== false,
+            warnings($warningPage)]);
+
+    connectToB();
+}
+
+echo "-- a disconnect whose event subscription PaymentHood does not end\n";
+
+$cases = [
+    // [the app whose shop's subscription is not ended, PaymentHood's answer, what its log line says of it]
+    'PaymentHood answers 500' => ['live', ['httpCode' => 500, 'error' => '',
+        'body' => '{"typeName":"InvalidOperationException","message":"' . $answerBody . '"}'],
+        ['httpCode' => 500, 'reason' => 'unexpected_status']],
+    'PaymentHood is unreachable' => ['sandbox', ['httpCode' => 0, 'body' => '', 'error' => $unreachable],
+        ['httpCode' => 0, 'reason' => 'unreachable']],
+    'PaymentHood answers 204, not 200' => ['live', ['httpCode' => 204, 'body' => '', 'error' => ''],
+        ['httpCode' => 204, 'reason' => 'unexpected_status']],
+];
+foreach ($cases as $case => [$app, $reply, $logged]) {
+    ageWarnings();
+    $other = $app === 'live' ? 'sandbox' : 'live';
+    $appIds = ['live' => 'app-b', 'sandbox' => 'app-b_sandbox'];
+    $paymentHood = new FakePaymentHood();
+    $paymentHood->appReplies[$appIds[$app]] = $reply;
+    $logFrom = count($GLOBALS['paymenthoodTestLog']);
+    request('POST', [], ['paymenthood_action' => 'disconnect', 'token' => $csrf]);
+    expectSame("$case to the end of the $app shop's subscription: both keys are retired all the same, and the admin is told the shop's events may go on",
+        [['notice' => 'disconnected', 'warnings' => true], [appKey('live', 'b'), appKey('sandbox', 'b')]],
+        [paymenthoodconnect_disconnect($admin, $paymentHood), $paymentHood->keysSent('DELETE')]);
+    expectSame("$case to the end of the $app shop's subscription: the end was asked for each shop, before its key's retirement",
+        [['PUT', appKey('live', 'b')], ['DELETE', appKey('live', 'b')], ['PUT', appKey('sandbox', 'b')], ['DELETE', appKey('sandbox', 'b')]],
+        $paymentHood->methodsAndKeys());
+    expectSame("$case to the end of the $app shop's subscription: the connection is gone all the same", [[], '0'],
+        [array_intersect_key(Capsule::settings(), $connectionSettings), Capsule::setting('activated')]);
+    expectSame("$case to the end of the $app shop's subscription: the module log names it, with the status and a reason of the plugin's own, and the other ended", sorted([
+        $other => ['adminId' => $admin, 'app' => $other, 'appId' => $appIds[$other], 'shopId' => shopId($other, 'b'),
+            'result' => 'ended', 'httpCode' => 200],
+        $app => array_merge(['adminId' => $admin, 'app' => $app, 'appId' => $appIds[$app], 'shopId' => shopId($app, 'b'),
+            'result' => 'not_ended'], $logged),
+    ]), sorted(array_column(subscriptionEnds($logFrom), null, 'app')));
+
+    $warningPage = page(['paymenthood_notice' => 'disconnected', 'paymenthood_warnings' => '1']);
+    $warningPages .= $warningPage;
+    expectSame("$case to the end of the $app shop's subscription: the page warns that that shop's events may go on, alone, linked to its shop's page",
+        [['events', $app, eventsWarning(ucfirst($app)), $shopPage($app)]], warnings($warningPage));
+
+    connectToB();
+}
+
+echo "-- a disconnect while the store is connected again\n";
+
+ageWarnings();
+$newer = ['LiveAppId' => 'app-c', 'LiveAppToken' => 'ph_live_KEY.c', 'LiveShopId' => shopId('live', 'c'),
+    'SandboxAppId' => 'app-c_sandbox', 'SandboxAppToken' => 'ph_sandbox_KEY.c', 'SandboxShopId' => shopId('sandbox', 'c')];
+array_push($secrets, 'ph_live_KEY.c', 'ph_sandbox_KEY.c');
+$paymentHood = new FakePaymentHood();
+$paymentHood->keyReplies[appKey('live', 'b')] = ['httpCode' => 500, 'body' => '', 'error' => ''];
+$paymentHood->onCall = function (string $method, string $key) use ($newer) {
+    // Another admin's connect is stored while the live key's retirement is on its way, before the sandbox key's calls.
+    if ($method === 'DELETE' && $key === appKey('live', 'b')) {
+        foreach ($newer as $setting => $value) {
+            Capsule::table('tblpaymentgateways')->where('setting', $setting)->update(['value' => $value]);
+        }
+    }
+};
+request('POST', [], ['paymenthood_action' => 'disconnect', 'token' => $csrf]);
+expectSame('a connection stored while the disconnect\'s calls were on their way is kept, and the admin told so, with the warnings of what the disconnect found',
+    [['notice' => 'disconnect_superseded', 'warnings' => true], sorted($newer + ['activated' => '1'])],
+    [paymenthoodconnect_disconnect($admin, $paymentHood), sorted(array_intersect_key(Capsule::settings(), $newer + ['activated' => '1']))]);
+expectSame('every call was made with the keys read at the disconnect\'s start, never the newer ones',
+    [appKey('live', 'b'), appKey('live', 'b'), appKey('sandbox', 'b'), appKey('sandbox', 'b')], $paymentHood->keysSent());
+$supersededPage = page(['paymenthood_notice' => 'disconnect_superseded', 'paymenthood_warnings' => '1']);
+$warningPages .= $supersededPage;
+expectSame('the page says the newer connection was kept, and warns of the key the disconnect could not retire',
+    [true, [['key', 'live', keyWarning('Live'), $shopPage('live')]]],
+    [strpos($supersededPage, 'The store was connected again while it was being disconnected, so that newer connection was kept.') !== false,
+        warnings($supersededPage)]);
+
+connectToB();
+
+echo "-- a disconnect whose keys PaymentHood does not retire, of a shop not known\n";
+
+// Neither retired: a 200 is no 204, and a redirect is not followed. The sandbox app's shop is not known.
+ageWarnings();
+Capsule::table('tblpaymentgateways')->where('setting', 'SandboxShopId')->delete();
+$paymentHood = new FakePaymentHood();
+$paymentHood->keyReplies[appKey('live', 'b')] = ['httpCode' => 200, 'body' => '{}', 'error' => ''];
+$paymentHood->keyReplies[appKey('sandbox', 'b')] = ['httpCode' => 307, 'body' => '', 'error' => ''];
+$logFrom = count($GLOBALS['paymenthoodTestLog']);
+request('POST', [], ['paymenthood_action' => 'disconnect', 'token' => $csrf]);
+expectSame('a key answered 200, or with a redirect, is not retired', ['notice' => 'disconnected', 'warnings' => true],
+    paymenthoodconnect_disconnect($admin, $paymentHood));
+expectSame('and the redirect is not followed: one retirement per key', 2, $paymentHood->count('/shop-keys/current'));
+expectSame('a shop not known has no subscription to end: only the live shop\'s is asked, and the log says why the other is not',
+    [[['PUT', appKey('live', 'b')], ['DELETE', appKey('live', 'b')], ['DELETE', appKey('sandbox', 'b')]],
+        ['ended', 'not_sent'], [null, 'no_shop_id']],
+    [$paymentHood->methodsAndKeys(), array_column(subscriptionEnds($logFrom), 'result'),
+        array_map(function ($line) { return $line['reason'] ?? null; }, subscriptionEnds($logFrom))]);
+$warningPage = page(['paymenthood_notice' => 'disconnected', 'paymenthood_warnings' => '1']);
+$warningPages .= $warningPage;
+$notKnownWarnings = [
+    ['key', 'live', keyWarning('Live'), $shopPage('live')],
+    ['events', 'sandbox', eventsWarning('Sandbox'), 'https://console.paymenthood.com/apps'],
+    ['key', 'sandbox', keyWarning('Sandbox'), 'https://console.paymenthood.com/apps'],
+];
+expectSame('the page warns of both keys, and of the events of the shop not known, whose links go to the console\'s apps',
+    $notKnownWarnings, warnings($warningPage));
+
+$paymentHood = new FakePaymentHood();
+request('POST', [], ['paymenthood_action' => 'disconnect', 'token' => $csrf]);
+expectSame('the same disconnect sent again finds no key, and erases none of the warnings waiting: its own page shows them',
+    [['notice' => 'disconnected', 'warnings' => true], [], $notKnownWarnings],
+    [paymenthoodconnect_disconnect($admin, $paymentHood), $paymentHood->requests,
+        warnings(page(['paymenthood_notice' => 'disconnected', 'paymenthood_warnings' => '1']))]);
+
+connectToB();
+$warningPage = page(['paymenthood_notice' => 'disconnected', 'paymenthood_warnings' => '1']);
+expectSame('a link that names it while the shop is connected shows nothing', [false, []],
+    [strpos($warningPage, 'paymenthood-notice') !== false, warnings($warningPage)]);
+
+$paymentHood = new FakePaymentHood();
+request('POST', [], ['paymenthood_action' => 'disconnect', 'token' => $csrf]);
+expectSame('a later disconnect that retires both keys says so as it always did', ['notice' => 'disconnected'],
+    paymenthoodconnect_disconnect($admin, $paymentHood));
+$warningPage = page(['paymenthood_notice' => 'disconnected', 'paymenthood_warnings' => '1']);
+expectSame('and the warnings still waiting are kept, not erased by it: a link that names them shows them', [true, $notKnownWarnings],
+    [strpos($warningPage, 'Disconnected. PaymentHood takes no payments until this WHMCS is connected again.') !== false,
+        warnings($warningPage)]);
+ageWarnings();
+expectSame('an hour later they are past their time, and shown no more', [],
+    warnings(page(['paymenthood_notice' => 'disconnected', 'paymenthood_warnings' => '1'])));
+
+echo "-- a connect whose old keys PaymentHood does not retire\n";
+
+/** A connect to a project, its exchange and the shops' subscriptions answered by this stand-in; gives the callback's result. */
+function connectWith(FakePaymentHood $paymentHood, string $projectId, string $tag): array
+{
+    global $admin, $code, $secrets;
+
+    $pending = startConnect($admin)['pending'];
+    $paymentHood->connectReply = ['httpCode' => 200, 'body' => connectionAnswer($projectId, "Shop $tag", $tag), 'error' => ''];
+    callbackRequest($pending['state'], ['projectId' => $projectId, 'authorizationCode' => $code]);
+    $result = paymenthoodconnect_callback($admin, $paymentHood);
+    $secrets[] = (string) Capsule::setting('webhookToken');
+
+    return $result;
+}
+
+connectToB();
+$projects = ['a' => $projectA, 'b' => $projectB];
+$appOf = function (string $tag, string $app): string {
+    return $app === 'live' ? "app-$tag" : "app-{$tag}_sandbox";
+};
+$oldShopPage = function (string $tag, string $app) use ($appOf): string {
+    return 'https://console.paymenthood.com/apps/' . $appOf($tag, $app) . '/shops/' . shopId($app, $tag);
+};
+$cases = [
+    // [the project connected, the project connected to, the old app whose key is not retired, its DELETE's answer, its log line]
+    'PaymentHood is unreachable' => ['b', 'a', 'live', ['httpCode' => 0, 'body' => '', 'error' => $unreachable],
+        ['httpCode' => 0, 'reason' => 'unreachable']],
+    'PaymentHood answers 500' => ['a', 'b', 'sandbox', ['httpCode' => 500, 'body' => '<html><body>' . $answerBody . '</body></html>', 'error' => ''],
+        ['httpCode' => 500, 'reason' => 'unexpected_status']],
+    'PaymentHood answers 401' => ['b', 'a', 'sandbox', ['httpCode' => 401, 'error' => '',
+        'body' => '{"typeName":"AuthenticationException","message":"' . $answerBody . '"}'],
+        ['httpCode' => 401, 'reason' => 'refused']],
+];
+foreach ($cases as $case => [$old, $new, $app, $reply, $logged]) {
+    ageWarnings();
+    $other = $app === 'live' ? 'sandbox' : 'live';
+    $paymentHood = new FakePaymentHood();
+    $paymentHood->keyReplies[appKey($app, $old)] = $reply;
+    $logFrom = count($GLOBALS['paymenthoodTestLog']);
+    expectSame("$case for the old $app key: the new project is connected all the same, and told that an old key was not retired",
+        ['notice' => 'connected', 'warnings' => true], connectWith($paymentHood, $projects[$new], $new));
+    expectSame("$case for the old $app key: the new project is stored and its shops subscribed, as ever",
+        [$projects[$new], appKey('live', $new), appKey('sandbox', $new), [appKey('live', $new), appKey('sandbox', $new)]],
+        [Capsule::setting('projectId'), Capsule::setting('LiveAppToken'), Capsule::setting('SandboxAppToken'),
+            array_values(array_map(function ($made) { return substr($made['headers'][0], 22); },
+                array_filter($paymentHood->requests, function ($made) use ($new) {
+                    return strpos($made['url'], "/apps/app-$new") !== false;
+                })))]);
+    expectSame("$case for the old $app key: the module log names the old app not retired, with the status and a reason of the plugin's own, and the other retired", sorted([
+        $other => ['adminId' => $admin, 'app' => $other, 'appId' => $appOf($old, $other), 'shopId' => shopId($other, $old),
+            'result' => 'retired', 'httpCode' => 204],
+        $app => array_merge(['adminId' => $admin, 'app' => $app, 'appId' => $appOf($old, $app), 'shopId' => shopId($app, $old),
+            'result' => 'not_retired'], $logged),
+    ]), sorted(array_column(logLines('connect_key_retirement', $logFrom), null, 'app')));
+
+    $warningPage = page(['paymenthood_notice' => 'connected', 'paymenthood_warnings' => '1']);
+    $warningPages .= $warningPage;
+    expectSame("$case for the old $app key: the page says the new project is connected, and warns of the old app's key alone, linked to the old shop's page",
+        [true, [['key', $app, keyWarning(ucfirst($app)), $oldShopPage($old, $app)]]],
+        [strpos($warningPage, 'This WHMCS is now connected to the project shown below.') !== false, warnings($warningPage)]);
+}
+
+$plainPage = page(['paymenthood_notice' => 'connected']);
+expectSame('the warnings stay out of the page whose address does not say there are any', [true, []],
+    [strpos($plainPage, 'This WHMCS is now connected to the project shown below.') !== false, warnings($plainPage)]);
+
+// Connected to A: its live shop's end refused, both its keys retired.
+ageWarnings();
+$paymentHood = new FakePaymentHood();
+$paymentHood->appReplies['app-a'] = ['httpCode' => 500, 'body' => '', 'error' => ''];
+expectSame('a connect whose old shop\'s end is refused is connected all the same, and told so', ['notice' => 'connected', 'warnings' => true],
+    connectWith($paymentHood, $projectB, 'b'));
+$oldEventsWarnings = [['events', 'live', eventsWarning('Live'), $oldShopPage('a', 'live')]];
+$warningPage = page(['paymenthood_notice' => 'connected', 'paymenthood_warnings' => '1']);
+$warningPages .= $warningPage;
+expectSame('and the page warns that the old live shop\'s events may go on, alone, linked to its page', $oldEventsWarnings, warnings($warningPage));
+
+$paymentHood = new FakePaymentHood();
+expectSame('a later connect that retires every old key says so as it always did', ['notice' => 'connected'],
+    connectWith($paymentHood, $projectA, 'a'));
+$warningPage = page(['paymenthood_notice' => 'connected', 'paymenthood_warnings' => '1']);
+expectSame('and the warnings still waiting are kept, not erased by it: a link that names them shows them',
+    [true, $oldEventsWarnings], [strpos($warningPage, 'This WHMCS is now connected to the project shown below.') !== false, warnings($warningPage)]);
+
+if (!function_exists('paymenthoodconnect_resultUrl')) {
+    expectTrue('the address an action\'s result is shown at can be read (paymenthoodconnect_resultUrl())', false);
+} else {
+    expectSame('an action\'s result is shown at the page\'s clean address, which says that there are warnings, and names no app', [
+        'addonmodules.php?module=paymenthoodconnect&paymenthood_notice=connected_events_failed_live&paymenthood_warnings=1',
+        'addonmodules.php?module=paymenthoodconnect&paymenthood_notice=disconnected',
+    ], [
+        paymenthoodconnect_resultUrl(['notice' => 'connected_events_failed_live', 'warnings' => true]),
+        paymenthoodconnect_resultUrl(['notice' => 'disconnected']),
+    ]);
+}
+
+echo "-- a disconnect of keys in the other app's slot, or without their app\n";
+
+/** Puts this connection, and only it, in the gateway's settings. */
+function storeSettings(array $settings): void
+{
+    Capsule::$tables['tblpaymentgateways'] = [];
+    foreach (array_merge(['name' => 'PaymentHood', 'type' => 'Invoices', 'visible' => 'on', 'activated' => '1', 'IsSandboxActivated' => ''],
+        $settings) as $setting => $value) {
+        Capsule::table('tblpaymentgateways')->insert(['gateway' => 'paymenthood', 'setting' => $setting, 'value' => $value]);
+    }
+}
+
+// A sandbox key in the live app's slot, its shop known; a live key in the sandbox app's slot, with no app id.
+storeSettings(['projectId' => $projectA, 'LiveAppId' => 'app-d', 'LiveAppToken' => 'ph_sandbox_KEY.d', 'LiveShopId' => shopId('sandbox', 'd'),
+    'SandboxAppToken' => 'ph_live_KEY.d', 'SandboxShopId' => shopId('live', 'd'), 'webhookToken' => str_repeat('2f', 32)]);
+array_push($secrets, 'ph_sandbox_KEY.d', 'ph_live_KEY.d', str_repeat('2f', 32));
+ageWarnings();
+$paymentHood = new FakePaymentHood();
+$paymentHood->keyReplies['ph_sandbox_KEY.d'] = ['httpCode' => 500, 'body' => '', 'error' => ''];
+$logFrom = count($GLOBALS['paymenthoodTestLog']);
+request('POST', [], ['paymenthood_action' => 'disconnect', 'token' => $csrf]);
+expectSame('every v2 key the store holds is sent to be retired, whatever slot it sits in, and a key with no app id ends no shop\'s events',
+    [['notice' => 'disconnected', 'warnings' => true], [['PUT', 'ph_sandbox_KEY.d'], ['DELETE', 'ph_sandbox_KEY.d'], ['DELETE', 'ph_live_KEY.d']]],
+    [paymenthoodconnect_disconnect($admin, $paymentHood), $paymentHood->methodsAndKeys()]);
+$warningPage = page(['paymenthood_notice' => 'disconnected', 'paymenthood_warnings' => '1']);
+$warningPages .= $warningPage;
+expectSame('each warning is labelled by its key\'s own mode, and the one of a key with no app id links to the console\'s apps', [
+    ['key', 'sandbox', keyWarning('Sandbox'), 'https://console.paymenthood.com/apps/app-d/shops/' . shopId('sandbox', 'd')],
+    ['events', 'live', eventsWarning('Live'), 'https://console.paymenthood.com/apps'],
+], warnings($warningPage));
+expectSame('and the module log names each key by its own mode', [['sandbox', 'app-d', 'not_retired', 'unexpected_status'], ['live', '', 'retired', null]],
+    array_map(function ($line) { return [$line['app'], $line['appId'], $line['result'], $line['reason'] ?? null]; }, retirements($logFrom)));
+
+// A v2 key in the live app's slot, and a version 1 token in the sandbox app's.
+storeSettings(['projectId' => $projectA, 'LiveAppId' => 'app-e', 'LiveAppToken' => 'ph_live_KEY.e', 'LiveShopId' => shopId('live', 'e'),
+    'SandboxAppId' => 'app-e_sandbox', 'SandboxAppToken' => 'V1KEY.e', 'webhookToken' => str_repeat('3e', 32)]);
+array_push($secrets, 'ph_live_KEY.e', 'V1KEY.e', str_repeat('3e', 32));
+ageWarnings();
+$paymentHood = new FakePaymentHood();
+$firstCallAt = null;
+$paymentHood->onCall = function () use (&$firstCallAt) {
+    if ($firstCallAt === null) {
+        $firstCallAt = count($GLOBALS['paymenthoodTestLog']);
+    }
+};
+$logFrom = count($GLOBALS['paymenthoodTestLog']);
+request('POST', [], ['paymenthood_action' => 'disconnect', 'token' => $csrf]);
+paymenthoodconnect_disconnect($admin, $paymentHood);
+$beforeFirstCall = array_values(array_filter(array_slice($GLOBALS['paymenthoodTestLog'], $logFrom, (int) $firstCallAt - $logFrom),
+    function ($entry) { return $entry['action'] === 'disconnect_key_retirement'; }));
+expectSame('every key\'s form is checked before any call is made: the version 1 token\'s line is written before the first call',
+    [['sandbox', 'not_sent']], array_map(function ($entry) { return [$entry['request']['app'], $entry['response']['result']]; }, $beforeFirstCall));
+
+// A store connected by a version before 1.5.0 holds version 1 tokens, which PaymentHood takes no more.
+ageWarnings();
+Capsule::$tables['tblpaymentgateways'] = [];
+foreach (['name' => 'PaymentHood', 'type' => 'Invoices', 'activated' => '1', 'IsSandboxActivated' => '', 'projectId' => $projectA,
+    'LiveAppId' => 'v1-app', 'LiveAppToken' => 'V1KEY.live', 'SandboxAppId' => 'v1-app_sandbox', 'SandboxAppToken' => 'V1KEY.sandbox',
+    'webhookToken' => str_repeat('1e', 32)] as $setting => $value) {
+    Capsule::table('tblpaymentgateways')->insert(['gateway' => 'paymenthood', 'setting' => $setting, 'value' => $value]);
+}
+array_push($secrets, 'V1KEY.live', 'V1KEY.sandbox', str_repeat('1e', 32));
+$paymentHood = new FakePaymentHood();
+$logFrom = count($GLOBALS['paymenthoodTestLog']);
+request('POST', [], ['paymenthood_action' => 'disconnect', 'token' => $csrf]);
+expectSame('a version 1 token is not sent: the store is disconnected, with no warning', [['notice' => 'disconnected'], [], '0'],
+    [paymenthoodconnect_disconnect($admin, $paymentHood), $paymentHood->requests, Capsule::setting('activated')]);
+expectSame('and the module log says why for each app', [
+    ['adminId' => $admin, 'app' => 'live', 'appId' => 'v1-app', 'shopId' => '', 'result' => 'not_sent', 'reason' => 'not_a_v2_key'],
+    ['adminId' => $admin, 'app' => 'sandbox', 'appId' => 'v1-app_sandbox', 'shopId' => '', 'result' => 'not_sent', 'reason' => 'not_a_v2_key'],
+], retirements($logFrom));
 
 echo "-- a shop that an earlier version activated, after the update\n";
 
@@ -812,7 +1390,12 @@ $paymentHood = new FakePaymentHood();
 $pending = startConnect($admin)['pending'];
 $paymentHood->connectReply = ['httpCode' => 200, 'body' => connectionAnswer($projectA, 'My shop', 'a'), 'error' => ''];
 callbackRequest($pending['state'], ['projectId' => $projectA, 'authorizationCode' => $code]);
+$logFrom = count($GLOBALS['paymenthoodTestLog']);
 expectSame('connecting it again to its project works', ['notice' => 'connected'], paymenthoodconnect_callback($admin, $paymentHood));
+expectSame('and no version 1 token is sent to be retired, nor to end a shop\'s events: the exchange and the new subscriptions alone',
+    [['POST', $code], ['PUT', 'ph_live_KEY.a'], ['PUT', 'ph_sandbox_KEY.a']], $paymentHood->methodsAndKeys());
+expectSame('the module log says why each old token was not sent', [['not_sent', 'not_a_v2_key'], ['not_sent', 'not_a_v2_key']],
+    array_map(function ($line) { return [$line['result'], $line['reason'] ?? null]; }, logLines('connect_key_retirement', $logFrom)));
 expectSame('it stays live, keeps the webhook token its apps know, and now has its project\'s name and v2 keys',
     ['', $oldWebhookToken, 'My shop', 'ph_live_KEY.a'],
     [Capsule::setting('IsSandboxActivated'), Capsule::setting('webhookToken'), Capsule::setting('projectName'), Capsule::setting('LiveAppToken')]);
@@ -830,6 +1413,24 @@ callbackRequest($pending['state'], ['projectId' => $projectA, 'authorizationCode
 expectSame('the answer is refused as incomplete', ['notice' => 'incomplete_answer'], paymenthoodconnect_callback($admin, $paymentHood));
 expectSame('and nothing that was stored changes, and nothing is subscribed', [$beforeV1Answer, 0],
     [Capsule::settings(), $paymentHood->count('/event-subscription')]);
+
+echo "-- how a call to the console API is sent\n";
+
+// The calls above went to a stand-in; these are the options cURL is given for the real ones.
+if (!method_exists('PaymentHoodConnection', 'curlOptions')) {
+    expectTrue('the options of a call can be read (PaymentHoodConnection::curlOptions())', false);
+} else {
+    $options = PaymentHoodConnection::curlOptions('DELETE', ['Authorization: Bearer k', 'Accept: application/json'], '');
+    expectSame('a call that carries a key follows no redirect, and gives up after 10 seconds to connect and 30 in all',
+        ['DELETE', false, 10, 30, ['Authorization: Bearer k', 'Accept: application/json']],
+        [$options[CURLOPT_CUSTOMREQUEST] ?? null, $options[CURLOPT_FOLLOWLOCATION] ?? null, $options[CURLOPT_CONNECTTIMEOUT] ?? null,
+            $options[CURLOPT_TIMEOUT] ?? null, $options[CURLOPT_HTTPHEADER] ?? null]);
+    expectTrue('a call without a body sends none, not an empty form', !array_key_exists(CURLOPT_POSTFIELDS, $options));
+    expectSame('a call with a body sends it', '{"a":1}', PaymentHoodConnection::curlOptions('POST', [], '{"a":1}')[CURLOPT_POSTFIELDS] ?? null);
+    $retireOptions = PaymentHoodConnection::curlOptions('DELETE', [], '', 10);
+    expectSame('a call given 10 seconds gives up after 10, to connect and in all', [10, 10],
+        [$retireOptions[CURLOPT_CONNECTTIMEOUT] ?? null, $retireOptions[CURLOPT_TIMEOUT] ?? null]);
+}
 
 echo "-- the source\n";
 
@@ -873,7 +1474,8 @@ expectSame('the projects API is called for /connections only, and by the addon o
 echo "-- what was logged, and shown\n";
 
 $log = (string) json_encode($GLOBALS['paymenthoodTestLog']);
-$shown = $notConnectedPage . $connectedPage . $settingsPage . $disconnectedPage . $updatedPage . $updatedSettingsPage . $withoutProjectId;
+$shown = $notConnectedPage . $connectedPage . $settingsPage . $disconnectedPage . $retiredPage . $warningPages . $updatedPage
+    . $updatedSettingsPage . $withoutProjectId;
 $leaked = [];
 foreach (array_unique($secrets) as $secret) {
     if (strpos($log, $secret) !== false || strpos($shown, $secret) !== false) {
@@ -883,15 +1485,18 @@ foreach (array_unique($secrets) as $secret) {
 expectTrue('there were secrets to look for', count(array_unique($secrets)) > 30);
 expectSame('no state, verifier, code, key, signing secret or webhook token is in the module log or on a page', [], $leaked);
 expectTrue('the module log names no callback address', strpos($log, 'paymenthood_state') === false && strpos($log, 'authorizationCode=') === false);
+expectSame('nor an answer\'s type name, nor a transport\'s error: a retirement\'s line says its status and a reason of the plugin\'s own', [],
+    array_values(array_filter(['AuthenticationException', 'InvalidOperationException', $unreachable],
+        function ($text) use ($log) { return strpos($log, $text) !== false; })));
 $actions = array_count_values(array_column($GLOBALS['paymenthoodTestLog'], 'action'));
-expectSame('the module log does tell what happened: seven connects, one disconnect',
-    [7, 1], [$actions['connect_completed'] ?? 0, $actions['connect_disconnected'] ?? 0]);
+expectSame('the module log does tell what happened: twenty-three connects, thirteen disconnects, and one disconnect that kept a newer connection',
+    [23, 13, 1], [$actions['connect_completed'] ?? 0, $actions['connect_disconnected'] ?? 0, $actions['connect_disconnect_superseded'] ?? 0]);
 expectTrue('and every start and every refusal', ($actions['connect_started'] ?? 0) > 10 && ($actions['connect_refused'] ?? 0) > 10);
 
 // Every reason an action can end with has words for the admin: the ones that were logged above, and the ones
 // PaymentHood's refusals map to.
 $reasons = ['connected', 'connected_events_failed', 'connected_events_failed_live',
-    'connected_events_failed_sandbox', 'disconnected', 'disconnect_failed'];
+    'connected_events_failed_sandbox', 'disconnected', 'disconnect_superseded', 'disconnect_failed'];
 foreach ($GLOBALS['paymenthoodTestLog'] as $entry) {
     if ($entry['action'] === 'connect_refused') {
         $reasons[] = $entry['response']['reason'];

@@ -27,7 +27,7 @@ function paymenthoodconnect_config()
         'name' => 'PaymentHood Connection',
         'description' => 'Connects this WHMCS to a PaymentHood project, shows which project is connected, and disconnects it. '
             . 'Used together with the PaymentHood payment gateway.',
-        'version' => '1.5.2',
+        'version' => '1.5.3',
         'author' => 'OmegaHood LLC',
         'fields' => [],
     ];
@@ -81,7 +81,8 @@ function paymenthoodconnect_output($vars)
     }
 
     if ($result === null) {
-        paymenthoodconnect_render(paymenthoodconnect_param($_GET, 'paymenthood_notice'));
+        paymenthoodconnect_render(paymenthoodconnect_param($_GET, 'paymenthood_notice'),
+            paymenthoodconnect_param($_GET, 'paymenthood_warnings') === '1');
         return;
     }
 
@@ -91,14 +92,37 @@ function paymenthoodconnect_output($vars)
 
     // The answer of every action is shown at the page's clean address, so that no code, no state and no form to send
     // again is left in the address bar or behind the browser's reload.
-    $cleanUrl = PaymentHoodHandler::getConnectionPageUrl() . '&paymenthood_notice=' . rawurlencode($result['notice']);
+    $cleanUrl = paymenthoodconnect_resultUrl($result);
     if (!headers_sent()) {
         paymenthoodconnect_redirect($cleanUrl);
     }
 
     echo '<script>if (window.history && history.replaceState) { history.replaceState(null, "", '
         . json_encode($cleanUrl, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT) . '); }</script>';
-    paymenthoodconnect_render($result['notice']);
+    paymenthoodconnect_render($result['notice'], !empty($result['warnings']));
+}
+
+/**
+ * The page's clean address that shows an action's result: its notice, and whether it has warnings of keys or shops'
+ * events not confirmed retired or stopped. The warnings stay in the admin's session (PaymentHoodConnection::keepWarnings()),
+ * so the address names no app.
+ *
+ * @param array{notice: string, warnings?: bool} $result
+ */
+function paymenthoodconnect_resultUrl(array $result): string
+{
+    return PaymentHoodHandler::getConnectionPageUrl() . '&paymenthood_notice=' . rawurlencode($result['notice'])
+        . (!empty($result['warnings']) ? '&paymenthood_warnings=1' : '');
+}
+
+/**
+ * An action's result, with whether its page shows the warnings kept for the admin.
+ *
+ * @return array{notice: string, warnings?: bool}
+ */
+function paymenthoodconnect_result(string $notice, bool $warnings): array
+{
+    return $warnings ? ['notice' => $notice, 'warnings' => true] : ['notice' => $notice];
 }
 
 /**
@@ -151,7 +175,7 @@ function paymenthoodconnect_start(int $adminId): array
  * a project id and a code. The pending connect is then used up, and only after that is PaymentHood called.
  *
  * @param callable|null $send Replaces the HTTP calls in the plain-PHP checks (tests/connect-check.php).
- * @return array{notice: string}
+ * @return array{notice: string, warnings?: bool}
  */
 function paymenthoodconnect_callback(int $adminId, ?callable $send = null): array
 {
@@ -207,6 +231,8 @@ function paymenthoodconnect_callback(int $adminId, ?callable $send = null): arra
     }
 
     try {
+        // The keys this connection replaces, read with no call between the read and the store that removes them.
+        $replaced = PaymentHoodConnection::heldApps();
         $stored = PaymentHoodConnection::storeConnection($connection);
     } catch (\Throwable $e) {
         // Only what kind of error: a database error's message can quote the keys it was writing.
@@ -215,6 +241,12 @@ function paymenthoodconnect_callback(int $adminId, ?callable $send = null): arra
             'exception' => get_class($e),
         ]);
     }
+
+    // The replaced keys are retired once the new ones are stored, not before: a store that failed keeps its connection,
+    // working, with its keys. They go before the new shops are subscribed, so an old shop's end can't follow its new
+    // subscription; whatever PaymentHood says of them, the new connection goes on.
+    $warnings = PaymentHoodConnection::retireKeys($adminId, $replaced, $connection, $send);
+    PaymentHoodConnection::keepWarnings($warnings, time());
 
     // What a connect does once the keys are stored: each shop is subscribed to its payment events.
     PaymentHoodHandler::clearAppInactiveState();
@@ -245,29 +277,53 @@ function paymenthoodconnect_callback(int $adminId, ?callable $send = null): arra
     ]);
 
     if ($liveRegistered && $sandboxRegistered) {
-        return ['notice' => 'connected'];
+        return paymenthoodconnect_result('connected', $warnings !== []);
     }
 
     // A shop that was not subscribed gets no events at all: a failed step, named by its app.
-    return ['notice' => 'connected_events_failed' . ($liveRegistered ? '_sandbox' : ($sandboxRegistered ? '_live' : ''))];
+    return paymenthoodconnect_result('connected_events_failed' . ($liveRegistered ? '_sandbox' : ($sandboxRegistered ? '_live' : '')),
+        $warnings !== []);
 }
 
 /**
- * The disconnect action: removes the stored connection. Only for a POST that carries WHMCS's CSRF token.
+ * The disconnect action: ends the shops' event subscriptions and retires the store's keys at PaymentHood, then removes
+ * the stored connection. Only for a POST that carries WHMCS's CSRF token.
  *
- * @return array{notice: string}
+ * @param callable|null $send Replaces the HTTP calls in the plain-PHP checks (tests/connect-check.php).
+ * @return array{notice: string, warnings?: bool}
  */
-function paymenthoodconnect_disconnect(int $adminId): array
+function paymenthoodconnect_disconnect(int $adminId, ?callable $send = null): array
 {
     if (!paymenthoodconnect_hasCsrfToken()) {
         return paymenthoodconnect_refuse($adminId, 'invalid_token');
     }
 
     $projectId = PaymentHoodHandler::getConnection()['projectId'];
+
+    // One snapshot of both apps, read before any call: every call is made with it, and the connection is cleared only
+    // while it is still that one, so a connect another admin stored meanwhile stays. Each key ends its shop's events and
+    // retires itself; the connection then goes whatever PaymentHood answered, as a PaymentHood out of reach never keeps
+    // the store connected, and the admin is told what could not be confirmed.
     try {
-        PaymentHoodConnection::clearConnection();
+        $snapshot = PaymentHoodConnection::heldApps();
     } catch (\Throwable $e) {
         return paymenthoodconnect_refuse($adminId, 'disconnect_failed', ['exception' => get_class($e)]);
+    }
+    $warnings = PaymentHoodConnection::retireKeys($adminId, $snapshot, null, $send);
+    $now = time();
+    PaymentHoodConnection::keepWarnings($warnings, $now);
+    // A disconnect that finds no key (sent twice, say) shows the warnings still waiting, never hides them.
+    $showWarnings = $warnings !== []
+        || (!PaymentHoodConnection::holdsKeys($snapshot) && PaymentHoodConnection::waitingWarnings($now) !== []);
+    try {
+        $cleared = PaymentHoodConnection::clearConnection($snapshot);
+    } catch (\Throwable $e) {
+        return paymenthoodconnect_refuse($adminId, 'disconnect_failed', ['exception' => get_class($e)]);
+    }
+
+    if (!$cleared) {
+        PaymentHoodHandler::safeLogModuleCall('connect_disconnect_superseded', ['adminId' => $adminId, 'projectId' => $projectId], []);
+        return paymenthoodconnect_result('disconnect_superseded', $showWarnings);
     }
 
     // A connect that was started and not finished is not finished after a disconnect either, and the notice about an
@@ -280,7 +336,7 @@ function paymenthoodconnect_disconnect(int $adminId): array
         'projectId' => $projectId,
     ], []);
 
-    return ['notice' => 'disconnected'];
+    return paymenthoodconnect_result('disconnected', $showWarnings);
 }
 
 /**
@@ -344,6 +400,32 @@ function paymenthoodconnect_eventsFailedNotice(string $apps): string
 }
 
 /**
+ * The warning of a key a connect or a disconnect could not confirm retired, or of a shop's events it could not confirm
+ * stopped, in the words every PaymentHood plugin uses, with the shop's page in PaymentHood's console as the link (the
+ * console's apps where the app or the shop is not known).
+ *
+ * @param array{warning: string, app: string, appId: string, shopId: string} $warning What PaymentHoodConnection::waitingWarnings() gave.
+ */
+function paymenthoodconnect_retirementWarning(array $warning): string
+{
+    $escape = function ($value) {
+        return htmlspecialchars((string) $value, ENT_QUOTES, 'UTF-8');
+    };
+
+    $app = $warning['app'] === 'sandbox' ? 'Sandbox' : 'Live';
+    $events = $warning['warning'] === 'events';
+    $words = $events
+        ? "PaymentHood could not confirm that the store's events of the $app app were stopped, so it may still send them; stop them in the PaymentHood console, on "
+        : "PaymentHood could not confirm that the store's key of the $app app was retired; if it is still active, revoke it in the PaymentHood console, on ";
+    $link = PaymentHoodHandler::consoleShopUrl(PaymentHoodConnection::isAppId($warning['appId']) ? $warning['appId'] : '',
+        PaymentHoodConnection::isProjectId($warning['shopId']) ? $warning['shopId'] : '');
+
+    return '<div class="alert alert-warning" data-testid="paymenthood-' . ($events ? 'events-not-stopped-' : 'key-not-retired-')
+        . $escape($warning['app']) . '">' . $escape($words)
+        . '<a href="' . $escape($link) . '" target="_blank" rel="noopener">' . $escape('its shop\'s page') . '</a>.</div>';
+}
+
+/**
  * What the page says after an action, by the action's result: the alert's kind and its text.
  *
  * @return array<string, array{0: string, 1: string}>
@@ -356,6 +438,7 @@ function paymenthoodconnect_notices(): array
         'connected_events_failed_live' => ['danger', paymenthoodconnect_eventsFailedNotice('the live app')],
         'connected_events_failed_sandbox' => ['danger', paymenthoodconnect_eventsFailedNotice('the sandbox app')],
         'disconnected' => ['success', 'Disconnected. PaymentHood takes no payments until this WHMCS is connected again.'],
+        'disconnect_superseded' => ['warning', 'The store was connected again while it was being disconnected, so that newer connection was kept.'],
         'cancelled' => ['info', 'The connect was cancelled on PaymentHood. Nothing was changed.'],
         'invalid_token' => ['danger', 'The security token of the form was missing or out of date. Nothing was changed; please try again.'],
         'gateway_inactive' => ['danger', 'Activate the PaymentHood payment gateway first (System Settings > Payment Gateways). Nothing was changed.'],
@@ -378,8 +461,10 @@ function paymenthoodconnect_notices(): array
 /**
  * The page: which project is connected, and the buttons. Showing it starts nothing and makes no state; the only
  * token in it is WHMCS's own CSRF token.
+ *
+ * @param bool $warnings Whether the action whose notice this is has warnings to show (the address says so).
  */
-function paymenthoodconnect_render(string $noticeCode): void
+function paymenthoodconnect_render(string $noticeCode, bool $warnings = false): void
 {
     $escape = function ($value) {
         return htmlspecialchars((string) $value, ENT_QUOTES, 'UTF-8');
@@ -399,6 +484,13 @@ function paymenthoodconnect_render(string $noticeCode): void
     if (isset($notices[$noticeCode]) && !$contradicted) {
         $html .= '<div class="alert alert-' . $notices[$noticeCode][0] . '" data-testid="paymenthood-notice">'
             . $escape($notices[$noticeCode][1]) . '</div>';
+
+        // The warnings are those kept for this admin in the session; the address names none.
+        if ($warnings) {
+            foreach (PaymentHoodConnection::waitingWarnings(time()) as $warning) {
+                $html .= paymenthoodconnect_retirementWarning($warning);
+            }
+        }
     }
 
     if (!$gatewayActive) {
