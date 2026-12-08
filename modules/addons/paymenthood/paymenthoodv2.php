@@ -568,8 +568,8 @@ final class PaymentHoodV2
      * @param array $headers The request's headers, as PaymentHoodHandler::collectRequestHeaders() gives them.
      * @return array{status: int, reason: string, appId?: string, invoiceId?: int, payment?: array}
      *     With 'payment' (view()), the state to apply to invoice 'invoiceId'. Without it, the answer: 2xx taken (a test
-     *     event, a type this plugin does not act on, a sandbox event in live mode), 4xx an event that can never be taken,
-     *     5xx one that may be later.
+     *     event, a type this plugin does not act on, a sandbox event in live mode, a payment of no invoice of this WHMCS),
+     *     4xx an event that can never be taken, 5xx one that may be later.
      */
     public static function takeEvent(string $rawBody, array $event, array $headers, string $authorization, int $now): array
     {
@@ -624,14 +624,16 @@ final class PaymentHoodV2
             return self::refuse(503, 'payment_mismatch', $eventId, $app['appId'], ['paymentId' => $paymentId]);
         }
 
-        // An invoice is named by its number alone, as on the browser's return; one this WHMCS does not have (a payment
-        // of another store of the shop) is never taken here.
+        // An invoice is named by its number alone, as on the browser's return. A payment of none this WHMCS has (another
+        // store of the shop, or one made outside a store) is answered 200 and skipped: a 4xx is sent again for days, and
+        // the merchant is mailed of events not delivered.
         $referenceId = $reply['json']['referenceId'] ?? null;
+        $skipped = ['paymentId' => $paymentId, 'referenceId' => $referenceId];
         if (!self::isInvoiceNumber($referenceId)) {
-            return self::refuse(400, 'not_an_invoice', $eventId, $app['appId'], ['paymentId' => $paymentId]);
+            return self::skip('not_an_invoice', $eventId, $app['appId'], $skipped);
         }
         if (!Capsule::table('tblinvoices')->where('id', (int) $referenceId)->exists()) {
-            return self::refuse(404, 'unknown_invoice', $eventId, $app['appId'], ['paymentId' => $paymentId]);
+            return self::skip('unknown_invoice', $eventId, $app['appId'], $skipped);
         }
 
         return [

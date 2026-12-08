@@ -1,6 +1,7 @@
 <?php
 // Plain-PHP checks for the merchant API v2's events at the callback (PaymentHoodV2::takeEvent()): the Bearer token, the
-// Standard Webhooks signature, the app an event names by its source, the payment read back with that app's key, and what
+// Standard Webhooks signature, the app an event names by its source, the payment read back with that app's key, a payment
+// of no invoice of this WHMCS skipped, and what
 // a v2 payment's state does to its invoice (PaymentHoodV2::view(), which the callback applies as it applies a v1 one). No
 // WHMCS and no network: tests/support/fake-whmcs.php, and PaymentHood answered by a stand-in in this file.
 //   php tests/v2-callback-check.php
@@ -237,17 +238,37 @@ $noPayment = json_encode(['specversion' => '1.0', 'id' => 'e2', 'source' => '/v2
 expectSame('a payment event that names no payment is refused, 400', [400, 'no_payment_id', false],
     $refused($take($noPayment, signed($noPayment, $liveSecret, $now))));
 
-foreach (['INV-42', '42a', '0', '007', '-1', '100/../57', '12345678901'] as $referenceId) {
+// A payment of no invoice of this WHMCS can never be taken here: a 4xx would be sent again for days, so it is skipped.
+$skippedLines = function (int $from, string $paymentId): array {
+    return array_values(array_filter(array_slice($GLOBALS['paymenthoodTestLog'], $from), function ($entry) use ($paymentId) {
+        return in_array($entry['action'], ['callback_event_v2_skipped', 'callback_event_v2_refused'], true)
+            && ($entry['response']['paymentId'] ?? null) === $paymentId;
+    }));
+};
+foreach (['5d1f0a3c-8e2b-4f6a-9c1d-7b3e2a4f6c80', 'INV-42', '42a', '0', '007', '-1', '100/../57', '12345678901'] as $referenceId) {
     $payments['06ABQ3Z1NOTINVOI'] = v2Payment('06ABQ3Z1NOTINVOI', $referenceId, 'captured', ['readyForFulfillment' => true]);
     $notInvoice = paymentEvent('app-live', '06ABQ3Z1NOTINVOI');
-    expectSame("a payment whose reference is \"$referenceId\", not an invoice's number, is refused, 400", [400, 'not_an_invoice', false],
+    $logFrom = count($GLOBALS['paymenthoodTestLog']);
+    expectSame("a payment whose reference is \"$referenceId\", not an invoice's number, is answered 200 and skipped", [200, 'not_an_invoice', false],
         $refused($take($notInvoice, signed($notInvoice, $liveSecret, $now))));
+    $lines = $skippedLines($logFrom, '06ABQ3Z1NOTINVOI');
+    expectSame("and logged once as skipped, with its payment and reference", [1, 'callback_event_v2_skipped', 'not_an_invoice', $referenceId],
+        [count($lines), $lines[0]['action'] ?? null, $lines[0]['response']['reason'] ?? null, $lines[0]['response']['referenceId'] ?? null]);
 }
 
 $payments['06ABQ3Z1OTHERSTO'] = v2Payment('06ABQ3Z1OTHERSTO', '44', 'captured', ['readyForFulfillment' => true]);
 $otherStore = paymentEvent('app-live', '06ABQ3Z1OTHERSTO');
-expectSame('a payment of an invoice this WHMCS does not have (another store of the shop) is refused, 404', [404, 'unknown_invoice', false],
+$logFrom = count($GLOBALS['paymenthoodTestLog']);
+expectSame('a payment of an invoice this WHMCS does not have (another store of the shop) is answered 200 and skipped', [200, 'unknown_invoice', false],
     $refused($take($otherStore, signed($otherStore, $liveSecret, $now))));
+$lines = $skippedLines($logFrom, '06ABQ3Z1OTHERSTO');
+expectSame('and logged once as skipped, with its payment and reference', [1, 'callback_event_v2_skipped', 'unknown_invoice', '44'],
+    [count($lines), $lines[0]['action'] ?? null, $lines[0]['response']['reason'] ?? null, $lines[0]['response']['referenceId'] ?? null]);
+expectSame('neither touched an invoice', ['Unpaid', 'Unpaid', false],
+    [Capsule::$tables['tblinvoices'][42]->status, Capsule::$tables['tblinvoices'][43]->status, isset(Capsule::$tables['tblinvoices'][44])]);
+$calls = [];
+expectSame('but one wrongly signed is still refused, 401, its payment not read', [401, 'signature_mismatch', false, []],
+    array_merge($refused($take($otherStore, signed($otherStore, $sandboxSecret, $now))), [$calls]));
 
 $unknown = paymentEvent('app-live', '06ABQ3Z1UNKNOWN0');
 expectSame('a payment PaymentHood does not know is refused, 404', [404, 'payment_not_found', false],
@@ -352,7 +373,9 @@ $reasons = array_column(array_column(array_filter($GLOBALS['paymenthoodTestLog']
     return $entry['action'] === 'callback_event_v2_refused';
 }), 'response'), 'reason');
 expectSame('every refusal is logged by its reason', true, in_array('bearer_mismatch', $reasons, true)
-    && in_array('signature_outside_window', $reasons, true) && in_array('not_an_invoice', $reasons, true));
+    && in_array('signature_outside_window', $reasons, true) && in_array('no_payment_id', $reasons, true));
+expectSame('and a payment of no invoice of this WHMCS is never logged as refused', false,
+    in_array('not_an_invoice', $reasons, true) || in_array('unknown_invoice', $reasons, true));
 
 echo $failures === 0 ? "\nAll checks passed.\n" : "\n$failures check(s) failed.\n";
 exit($failures === 0 ? 0 : 1);

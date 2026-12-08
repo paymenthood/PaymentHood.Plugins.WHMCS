@@ -1,6 +1,7 @@
 <?php
 // Plain-PHP checks for PaymentHood's callback (PaymentHoodCallback, whose answer modules/gateways/callback/paymenthood.php
-// sends): an event answered 200 once it is processed and 503 where it may be later, so PaymentHood sends it again; a body
+// sends): an event answered 200 once it is processed and 503 where it may be later, so PaymentHood sends it again; one of a
+// payment of no invoice of this WHMCS answered 200 and skipped; a body
 // that is no event refused; the customer's return sent to the invoice's page as the payment ended, an invoice's number
 // taken as text alone; and no exception's trace or message in an answer or the log. No WHMCS and no network:
 // tests/support/fake-whmcs.php, and PaymentHood answered by a stand-in in this file.
@@ -139,6 +140,16 @@ $answer = $event('P51');
 $answersLeft = null;
 expectSame('an event whose payment could not be read again under the invoice\'s lock is answered 503, and changes nothing', [503, 'Unpaid'],
     [$answer['status'], status(51)]);
+
+// A payment of no invoice of this WHMCS is answered as processed, so PaymentHood does not send it again for days.
+$payments['5d1f0a3c-8e2b-4f6a-9c1d-7b3e2a4f6c80'] = captured('5d1f0a3c-8e2b-4f6a-9c1d-7b3e2a4f6c80');
+expectSame('an event of a payment whose reference is no invoice\'s number is answered 200, skipped',
+    [200, '{"status":"processed","reason":"not_an_invoice"}'],
+    array_values(array_intersect_key($event('P5d1f0a3c-8e2b-4f6a-9c1d-7b3e2a4f6c80'), ['status' => 0, 'body' => 0])));
+$payments['99'] = captured('99');
+expectSame('and one of an invoice this WHMCS does not have, 200, skipped, no invoice made of it',
+    [200, '{"status":"processed","reason":"unknown_invoice"}', false],
+    array_merge(array_values(array_intersect_key($event('P99'), ['status' => 0, 'body' => 0])), [isset(Capsule::$tables['tblinvoices'][99])]));
 
 echo "-- the customer's return\n";
 
