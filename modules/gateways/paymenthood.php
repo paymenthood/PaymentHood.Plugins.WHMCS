@@ -396,7 +396,7 @@ function paymenthood_refundV2(int $invoiceId, string $transactionId, $refundAmou
     $whole = PaymentHoodV2::moneyValue($payment['capturedAmount'] ?? $payment['amount'] ?? null);
     if (round(abs((float) $refundAmount - $whole), 2) >= 0.01) {
         return paymenthood_refundNotRecordedV2($invoiceId, 'PaymentHood refunds a payment whole: '
-            . PaymentHoodV2::money($whole) . ' ' . ($paymentCurrency !== '' ? $paymentCurrency : $currency)
+            . PaymentHoodV2::money($whole, $paymentCurrency) . ' ' . $paymentCurrency
             . '. Refund that amount, or record a part as a refund made outside WHMCS. No money was moved.');
     }
 
@@ -508,7 +508,7 @@ function paymenthood_refundOutcomeV2(int $invoiceId, array $refund, string $refe
     $status = isset($refund['status']) && is_string($refund['status']) ? $refund['status'] : '';
 
     if ($refundId !== '' && ($status === 'succeeded' || ($status === 'pending' && !$isReadBack))) {
-        $claim = PaymentHoodInvoice::claimRefund($invoiceId, $refundId, $status, PaymentHoodV2::money($refundAmount), $currency);
+        $claim = PaymentHoodInvoice::claimRefund($invoiceId, $refundId, $status, PaymentHoodV2::money($refundAmount, $currency), $currency);
         if ($claim === 'booked') {
             return paymenthood_refundNotRecordedV2($invoiceId, 'PaymentHood made the refund (' . $refundId . '), and it is already '
                 . 'booked in this invoice: its event booked it. Nothing more was recorded.');

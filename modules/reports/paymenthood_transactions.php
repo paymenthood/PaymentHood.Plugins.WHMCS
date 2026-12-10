@@ -57,6 +57,7 @@ try {
 
     $query = \WHMCS\Database\Capsule::table('tblorders as o')
         ->leftJoin('tblclients as c', 'o.userid', '=', 'c.id')
+        ->leftJoin('tblcurrencies as cur', 'c.currency', '=', 'cur.id')
         ->leftJoin('tblinvoices as i', 'o.invoiceid', '=', 'i.id')
         ->leftJoin('tblaccounts as a', function ($join) {
             $join->on('a.invoiceid', '=', 'i.id')
@@ -72,6 +73,7 @@ try {
             'c.firstname',
             'c.lastname',
             'c.companyname',
+            'cur.code as currency_code',
             'a.fees as transaction_fee',
         ])
         ->orderBy('o.id', 'desc');
@@ -114,6 +116,13 @@ try {
     $reportdata['tablevalues'] = [];
     $reportdata['tablesort'] = true;
 
+    // An amount in its client's currency (the store's default for a client that names none), in that currency's decimals.
+    $defaultCurrency = (string) \WHMCS\Database\Capsule::table('tblcurrencies')->where('default', 1)->value('code');
+    $money = function ($amount, $currencyCode) use ($defaultCurrency): string {
+        $code = strtoupper(trim(is_string($currencyCode) && trim($currencyCode) !== '' ? $currencyCode : $defaultCurrency));
+        return htmlspecialchars(PaymentHoodCurrency::format($amount, $code) . ($code !== '' ? ' ' . $code : ''));
+    };
+
     foreach ($rows as $row) {
         $clientName = '';
         if (!empty($row->companyname)) {
@@ -127,7 +136,8 @@ try {
 
         $provider = isset($row->provider) && $row->provider !== '' ? (string) $row->provider : '-';
         
-        $fee = isset($row->transaction_fee) && $row->transaction_fee > 0 ? '$' . number_format((float) $row->transaction_fee, 2) : '-';
+        $currencyCode = $row->currency_code ?? null;
+        $fee = isset($row->transaction_fee) && $row->transaction_fee > 0 ? $money($row->transaction_fee, $currencyCode) : '-';
 
         $detailsCell = '-';
         $paymenthoodAppId = isset($row->paymenthood_app_id) ? trim((string) $row->paymenthood_app_id) : '';
@@ -148,7 +158,7 @@ try {
             '<a href="clientssummary.php?userid=' . (int) $row->client_id . '">' . htmlspecialchars($clientName) . '</a>',
             'PaymentHood',
             htmlspecialchars($provider),
-            '$' . number_format((float) $row->amount, 2),
+            $money($row->amount, $currencyCode),
             $fee,
             $detailsCell,
         ];

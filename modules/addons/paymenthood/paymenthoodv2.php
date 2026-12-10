@@ -5,6 +5,8 @@ if (!defined("WHMCS")) {
     die("This file cannot be accessed directly");
 }
 
+require_once __DIR__ . '/paymenthoodcurrency.php';
+
 /**
  * PaymentHood's merchant API version 2 (https://www.paymenthood.com/developer/v2/), which a store calls with its shop's
  * key ("ph_live_..." or "ph_sandbox_...").
@@ -229,10 +231,13 @@ final class PaymentHoodV2
 
     // ── Values ──────────────────────────────────────────────────────────
 
-    /** An amount as v2 takes it: a decimal string with the currency's decimals, two for every currency PaymentHood takes. */
-    public static function money($amount): string
+    /**
+     * An amount as v2 takes it: a decimal string in its currency's decimals ("1234" of JPY, "12.50" of USD), as
+     * PaymentHoodCurrency::format() writes it; a fraction the currency can't hold is sent as it is, for PaymentHood to refuse.
+     */
+    public static function money($amount, string $currency): string
     {
-        return number_format(round((float) $amount, 2), 2, '.', '');
+        return PaymentHoodCurrency::format($amount, $currency);
     }
 
     /** @param mixed $money A v2 money object; 0 where there is none. */

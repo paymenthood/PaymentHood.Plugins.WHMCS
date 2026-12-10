@@ -1369,7 +1369,7 @@ class PaymentHoodHandler
 
         return [
             'referenceId' => (string) $invoiceId,
-            'amount' => ['value' => PaymentHoodV2::money($amount), 'currency' => strtoupper(trim($currency))],
+            'amount' => ['value' => PaymentHoodV2::money($amount, $currency), 'currency' => strtoupper(trim($currency))],
             'captureMode' => 'automatic',
             'customer' => $customer,
             'order' => $order,

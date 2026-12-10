@@ -52,6 +52,7 @@ PaymentHood.Plugins.WHMCS/
     │   ├── paymenthood/
     │   │   ├── paymenthoodhandler.php                           # Core handler class (business logic)
     │   │   ├── paymenthoodv2.php                                # PaymentHood's merchant API v2: calls, payments, events
+    │   │   ├── paymenthoodcurrency.php                          # Each currency's decimals (ISO 4217), and amounts in them
     │   │   ├── paymenthoodinvoice.php                           # A payment's state applied to its WHMCS invoice
     │   │   ├── paymenthoodcallback.php                          # The callback's answers: events and the customer's return
     │   │   └── templates/
@@ -160,7 +161,7 @@ Central business logic class containing:
 - `paymenthood_getPaymentBaseUrl()`, `paymenthood_getPaymentAppBaseUrl()`, `paymenthood_ConsoleUrl()` - PaymentHood's addresses: production's, or another deployment's from `configuration.php` (see [Another PaymentHood Deployment](#another-paymenthood-deployment))
 
 **Merchant API v2** (`modules/addons/paymenthood/paymenthoodv2.php`, class `PaymentHoodV2`): the store calls version 2 at `https://merchant-api.paymenthood.com/v2/apps/{appId}` with its shop's key (`ph_…`, from a connect of 1.5.0 or later). A store that still holds a version 1 token, from a connect before 1.5.0, makes no call with it: its admin pages say to connect again, a payment start shows the customer a plain message and tells the admins why, and a renewal is not charged. Every call has a 10 second connect timeout and a 30 second total timeout (a renewal's charge 60 seconds); a refusal is a problem (RFC 9457), logged by its status, code and trace id, never with the key.
-- A payment starts as `POST /v2/apps/{appId}/payments` (the invoice's id as its reference and its order, the amount, automatic capture, the customer with their telephone in E.164, the return address) and `POST .../payments/{paymentId}/checkout-sessions`, whose link the customer is sent to. The invoice's open payment gets a new session while it asks what the invoice asks now (its amount due and currency); one made for another amount, or one that ended, is shown as ended, and the admins hear of the first. Only the invoice's own payment, with its id, is opened, and the invoice is bound to the payment's app first
+- A payment starts as `POST /v2/apps/{appId}/payments` (the invoice's id as its reference and its order, the amount in its currency's own decimals, as ISO 4217 has them: `1234` of JPY, `12.50` of USD, automatic capture, the customer with their telephone in E.164, the return address) and `POST .../payments/{paymentId}/checkout-sessions`, whose link the customer is sent to. The invoice's open payment gets a new session while it asks what the invoice asks now (its amount due and currency); one made for another amount, or one that ended, is shown as ended, and the admins hear of the first. Only the invoice's own payment, with its id, is opened, and the invoice is bound to the payment's app first. An amount with a fraction its currency can't hold (a yen fraction from tax) is sent as it is, never rounded: PaymentHood refuses it, the customer is told the payment could not start, and the admins hear PaymentHood's reason
 - A payment is made for an unpaid invoice alone
 - The invoice's payment is looked up as `GET /v2/apps/{appId}/payments?referenceId={invoiceId}&pageSize=1`; an answer without its list, an entry that is no payment, or a payment of another reference, leaves it unknown: the renewal cron charges nothing then. The invoice page keeps credit and the other payment methods blocked while the invoice's payment may still be paid or settle (created, pending, authorized, captured and ready but not recorded yet, or unknown); while it is captured, not recorded and held for the shop to check (refunded in part, disputed, held for review, on hold), where the page says the payment is being checked; and while its money went back from a new order's invoice that is about to be cancelled. Once it failed, was canceled or expired, or its money went back from a renewal's invoice, or from one the client was sent to pay another way, the client pays another way, and the page says it can no longer be paid online. A checkout is blocked only by a payment in progress (the client's latest unpaid PaymentHood invoice may be an older one, held). Where the client area alone reads a payment that its events and the customer's return would have applied (a capture ready and not recorded, a hold not noted and told, a new order's invoice not cancelled, a renewal's failure not noted), it applies it, as they would, under the invoice's lock; one that does not go through there (an order WHMCS did not accept) is the cron's to finish. The app's status is `GET /v2/apps/{appId}`; only the app of the mode in use marks the app inactive on the admin pages, or clears it
 - Links into PaymentHood's console go to the app's pages: `/apps/{appId}/gateways`, `/apps/{appId}/payments/{paymentId}` (by the payment's id, or the number version 1 gave a payment it made) and `/apps/{appId}/billing` (an inactive app's project)
@@ -215,6 +216,7 @@ Smarty template for subscription management:
    /path/to/whmcs/includes/hooks/paymenthood-payment-profiles-hook.php
    /path/to/whmcs/modules/addons/paymenthood/paymenthoodhandler.php
    /path/to/whmcs/modules/addons/paymenthood/paymenthoodv2.php
+   /path/to/whmcs/modules/addons/paymenthood/paymenthoodcurrency.php
    /path/to/whmcs/modules/addons/paymenthood/paymenthoodinvoice.php
    /path/to/whmcs/modules/addons/paymenthood/templates/connection-status.php
    /path/to/whmcs/modules/addons/paymenthood/templates/manage-subscription.tpl
@@ -365,7 +367,7 @@ All operations are logged via WHMCS's `logModuleCall()`:
 The connect never logs the code, the code verifier, the state, a key, the webhook token, a signing secret or the address it was called with. No call logs a key, and a checkout session's link, the payer's own, is logged by its session id alone.
 
 ### Plain-PHP Checks
-Ten scripts check the parts that need no WHMCS and no network; each exits 1 when an expectation fails:
+Eleven scripts check the parts that need no WHMCS and no network; each exits 1 when an expectation fails:
 ```bash
 php tests/connect-check.php              # connecting, disconnecting, and what may be logged
 php tests/v2-callback-check.php          # v2 events: Bearer token, signature, app by source and mode, the payment's state
@@ -377,6 +379,7 @@ php tests/order-payload-check.php        # the order sent with a payment: what i
 php tests/checkout-failure-check.php     # how a customer's failed checkout reaches the administrators
 php tests/payment-start-check.php        # where a payment may start
 php tests/service-address-check.php      # PaymentHood's addresses, and another deployment's from configuration.php
+php tests/currency-decimals-check.php    # amounts in their currency's decimals (JPY none, USD two): sent, refunded, read back
 ```
 
 ### Another PaymentHood Deployment

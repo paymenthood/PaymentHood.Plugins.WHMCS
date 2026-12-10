@@ -655,7 +655,10 @@ final class PaymentHoodInvoice
         return $details;
     }
 
-    /** An amount of a payment in a note, written one way ("10.00 USD", "10.005 KWD"), or that PaymentHood did not tell it. */
+    /**
+     * An amount of a payment in a note, written one way, in its currency's decimals ("10.00 USD", "1234 JPY", "10.005 KWD"),
+     * or that PaymentHood did not tell it.
+     */
     private static function moneyText($value, $currency): string
     {
         $amount = PaymentHoodV2::normalizeMoney($value);
@@ -664,7 +667,7 @@ final class PaymentHoodInvoice
         }
 
         $code = is_string($currency) ? strtoupper(trim($currency)) : '';
-        return $amount . ($code !== '' ? ' ' . $code : '');
+        return $code !== '' ? PaymentHoodV2::money($amount, $code) . ' ' . $code : $amount;
     }
 
     /**
@@ -1066,7 +1069,7 @@ final class PaymentHoodInvoice
                 'invoiceid' => $invoiceId,
                 'transid' => $refundId,
                 'description' => 'Refund via PaymentHood (payment ' . $paymentId . ')',
-                'amountout' => PaymentHoodV2::money(PaymentHoodV2::moneyValue($amount)),
+                'amountout' => PaymentHoodV2::money(PaymentHoodV2::moneyValue($amount), $currency),
                 'allowduplicatetransid' => true,
             ]);
             $row = $added !== null ? self::bookedRefund($invoiceId, $refundId) : null;
