@@ -27,7 +27,7 @@ function paymenthoodconnect_config()
         'name' => 'PaymentHood Connection',
         'description' => 'Connects this WHMCS to a PaymentHood project, shows which project is connected, and disconnects it. '
             . 'Used together with the PaymentHood payment gateway.',
-        'version' => '1.5.4',
+        'version' => '1.5.5',
         'author' => 'OmegaHood LLC',
         'fields' => [],
     ];

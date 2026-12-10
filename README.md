@@ -256,8 +256,8 @@ Finish the connect within 15 minutes, in the browser you started it in. The addr
 - **Utilities → Logs → Module Log** has a `connect_completed` entry for the module `paymenthood`
 - Test with a sample invoice. A shop connected for the first time starts in sandbox mode; untick **Use Sandbox Mode** in the gateway settings to take live payments
 
-### Upgrading to 1.5.4
-From 1.5.0, 1.5.1, 1.5.2 or 1.5.3, upload the new files over the old ones (from 1.5.0 or 1.5.1, the new `modules/addons/paymenthood/templates/invoice-payment-held.php` among them): the shop stays connected, and nothing is to be set. From any earlier version, the update is the same two steps:
+### Upgrading to 1.5.5
+From 1.5.0, 1.5.1, 1.5.2, 1.5.3 or 1.5.4, upload the new files over the old ones, the new `modules/addons/paymenthood/paymenthoodcurrency.php` among them (and from 1.5.0 or 1.5.1, the new `modules/addons/paymenthood/templates/invoice-payment-held.php`): the shop stays connected, and nothing is to be set. From any earlier version, the update is the same two steps:
 1. Upload all the new files over the old ones, `modules/addons/paymenthood/paymenthoodv2.php`, `paymenthoodinvoice.php` and `paymenthoodcallback.php` among them. `modules/addons/paymenthood/templates/invoice-continue.php` is no longer used, and may be deleted.
 2. Connect the shop again: open **Addons → PaymentHood Connection**, click **Connect to another project** and choose the same project and its shop. Coming from 1.3.x or earlier, first activate the **PaymentHood Connection** addon and give your administrator role access to it, as in Step 3: it replaces the **Activate PaymentHood** button.
 
@@ -509,7 +509,11 @@ This plugin is proprietary software provided by PaymentHood. All rights reserved
 
 ## 🔄 Version History
 
-### Version 1.5.4 (Current)
+### Version 1.5.5 (Current)
+- Fix: an invoice in a currency whose amounts have other than two decimals, such as Japanese yen (JPY, none) or Kuwaiti dinar (KWD, three), pays. Its amount is sent in the currency's own decimals (`1500` yen, not `1500.00`), as PaymentHood's merchant API refuses an amount of more decimals than its currency has; a refund's amount, the amounts read back and the transactions report go the same way. Amounts of two-decimal currencies, USD and EUR among them, are as before.
+- Upgrading: upload the new files over the old ones, the new `modules/addons/paymenthood/paymenthoodcurrency.php` among them; the shop stays connected and nothing is to be set.
+
+### Version 1.5.4
 - Fix: a payment that is for no invoice of this WHMCS, such as a payment made outside WHMCS or one of another store, no longer leaves PaymentHood reporting events not delivered. Before, the store refused the payment's events, PaymentHood sent them again for 10 days, and mailed you that they were not delivered. Now they are accepted and skipped: no invoice is touched, and each is noted once in the module log (`callback_event_v2_skipped`, with the payment's ID and reference). An event that is not signed by PaymentHood is still refused.
 
 ### Version 1.5.3
