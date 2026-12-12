@@ -45,7 +45,7 @@ PaymentHood.Plugins.WHMCS/
 │   └── hooks/
 │       ├── paymenthood-checkout-label-hook.php                  # Checkout label customization hook
 │       ├── paymenthood-cron-hook.php                            # Cron job hook for automated payments
-│       └── paymenthood-payment-profiles-hook.php                # Payment profiles management hook
+│       └── paymenthood-payment-profiles-hook.php                # The app's gateways, shown at checkout when PaymentHood is chosen
 │
 └── modules/
     ├── addons/
