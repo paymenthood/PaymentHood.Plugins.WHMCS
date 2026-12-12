@@ -27,7 +27,7 @@ function paymenthoodconnect_config()
         'name' => 'PaymentHood Connection',
         'description' => 'Connects this WHMCS to a PaymentHood project, shows which project is connected, and disconnects it. '
             . 'Used together with the PaymentHood payment gateway.',
-        'version' => '1.5.5',
+        'version' => '1.6.0',
         'author' => 'OmegaHood LLC',
         'fields' => [],
     ];
@@ -104,7 +104,7 @@ function paymenthoodconnect_output($vars)
 
 /**
  * The page's clean address that shows an action's result: its notice, and whether it has warnings of keys or shops'
- * events not confirmed retired or stopped. The warnings stay in the admin's session (PaymentHoodConnection::keepWarnings()),
+ * events not confirmed retired or stopped, or left as they were. The warnings stay in the admin's session (PaymentHoodConnection::keepWarnings()),
  * so the address names no app.
  *
  * @param array{notice: string, warnings?: bool} $result
@@ -402,9 +402,11 @@ function paymenthoodconnect_eventsFailedNotice(string $apps): string
 /**
  * The warning of a key a connect or a disconnect could not confirm retired, or of a shop's events it could not confirm
  * stopped, in the words every PaymentHood plugin uses, with the shop's page in PaymentHood's console as the link (the
- * console's apps where the app or the shop is not known).
+ * console's apps where the app or the shop is not known); and of a key and events left as they were, in one sentence
+ * that says why.
  *
- * @param array{warning: string, app: string, appId: string, shopId: string} $warning What PaymentHoodConnection::waitingWarnings() gave.
+ * @param array{warning: string, app: string, appId: string, shopId: string, reason: string, address: string, during: string} $warning
+ *        What PaymentHoodConnection::waitingWarnings() gave.
  */
 function paymenthoodconnect_retirementWarning(array $warning): string
 {
@@ -413,16 +415,42 @@ function paymenthoodconnect_retirementWarning(array $warning): string
     };
 
     $app = $warning['app'] === 'sandbox' ? 'Sandbox' : 'Live';
+    $link = PaymentHoodHandler::consoleShopUrl(PaymentHoodConnection::isAppId($warning['appId']) ? $warning['appId'] : '',
+        PaymentHoodConnection::isProjectId($warning['shopId']) ? $warning['shopId'] : '');
+    $linked = '<a href="' . $escape($link) . '" target="_blank" rel="noopener">' . $escape('its shop\'s page') . '</a>';
+
+    if ($warning['warning'] === 'left') {
+        $see = ' (see ' . $linked . ')';
+        switch ($warning['reason']) {
+            case 'another_address':
+                $why = $escape("PaymentHood sends the events of the $app app's shop to "
+                    . PaymentHoodConnection::addressShown($warning['address']) . ', so its key and events were left as they were');
+                break;
+            case 'no_system_url':
+                $why = $escape("WHMCS has no System URL to tell this site's events address by, so the key and events of the $app "
+                    . "app's shop were left as they were") . $see;
+                break;
+            case 'no_app_id':
+                $why = $escape("This site does not hold the $app app's id, so its key and the events of its shop were left as they "
+                    . 'were') . $see;
+                break;
+            default:
+                $why = $escape("PaymentHood could not be asked where it sends the events of the $app app's shop, so its key and "
+                    . 'events were left as they were') . $see;
+        }
+        $done = $warning['during'] === 'connect' ? 'replaced' : 'cleared';
+
+        return '<div class="alert alert-warning" data-testid="paymenthood-key-and-events-left-' . $escape($warning['app']) . '">'
+            . $why . $escape("; only this site's connection was $done.") . '</div>';
+    }
+
     $events = $warning['warning'] === 'events';
     $words = $events
         ? "PaymentHood could not confirm that the store's events of the $app app were stopped, so it may still send them; stop them in the PaymentHood console, on "
         : "PaymentHood could not confirm that the store's key of the $app app was retired; if it is still active, revoke it in the PaymentHood console, on ";
-    $link = PaymentHoodHandler::consoleShopUrl(PaymentHoodConnection::isAppId($warning['appId']) ? $warning['appId'] : '',
-        PaymentHoodConnection::isProjectId($warning['shopId']) ? $warning['shopId'] : '');
 
     return '<div class="alert alert-warning" data-testid="paymenthood-' . ($events ? 'events-not-stopped-' : 'key-not-retired-')
-        . $escape($warning['app']) . '">' . $escape($words)
-        . '<a href="' . $escape($link) . '" target="_blank" rel="noopener">' . $escape('its shop\'s page') . '</a>.</div>';
+        . $escape($warning['app']) . '">' . $escape($words) . $linked . '.</div>';
 }
 
 /**

@@ -9,11 +9,6 @@ add_hook('ClientAreaPageCart', 1, function ($vars) {
             return [];
         }
 
-        $isSandbox = PaymentHoodHandler::isSandboxModeEnabled();
-        if (!$isSandbox) {
-            return [];
-        }
-
         $gatewaysVar = $vars['gateways'] ?? null;
         if (!is_array($gatewaysVar)) {
             return [];
@@ -23,6 +18,7 @@ add_hook('ClientAreaPageCart', 1, function ($vars) {
         // Your output shows: $vars['gateways']['gateways'][sysname] = gatewayInfo
         $isNested = isset($gatewaysVar['gateways']) && is_array($gatewaysVar['gateways']);
         $gatewayList = $isNested ? $gatewaysVar['gateways'] : $gatewaysVar;
+        $changed = false;
 
         foreach ($gatewayList as $idx => $gateway) {
             if (!is_array($gateway)) {
@@ -31,6 +27,21 @@ add_hook('ClientAreaPageCart', 1, function ($vars) {
 
             $sysname = strtolower((string) ($gateway['sysname'] ?? ($gateway['module'] ?? $idx)));
             if ($sysname !== 'paymenthood') {
+                continue;
+            }
+
+            // PaymentHood is offered only where its checkout page offers a way to pay in the cart's currency: a payer sent
+            // there through gateways that offer none would find no way to pay. Where the app takes no payments, or its
+            // gateways can't be read, it is not offered either.
+            $credentials = PaymentHoodHandler::getGatewayCredentials();
+            if (PaymentHoodHandler::checkoutOffer((string) ($credentials['appId'] ?? ''), (string) ($credentials['token'] ?? ''),
+                    PaymentHoodHandler::sessionCurrencyCode())['offer'] !== PaymentHoodHandler::OFFERED) {
+                unset($gatewayList[$idx]);
+                $changed = true;
+                continue;
+            }
+
+            if (!PaymentHoodHandler::isSandboxModeEnabled()) {
                 continue;
             }
 
@@ -53,6 +64,11 @@ add_hook('ClientAreaPageCart', 1, function ($vars) {
             if (array_key_exists('displayname', $gateway)) {
                 $gatewayList[$idx]['displayname'] = $sandboxLabel;
             }
+            $changed = true;
+        }
+
+        if (!$changed) {
+            return [];
         }
 
         if ($isNested) {

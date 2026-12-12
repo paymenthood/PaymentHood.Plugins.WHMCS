@@ -6,7 +6,7 @@ if (!defined("WHMCS")) {
 
 /**
  * How many decimals each currency has (its ISO 4217 minor unit: JPY none, USD two, KWD three), and an amount written in
- * them, as PaymentHood's merchant API v2 takes it: it refuses a value written with more decimals than its currency has,
+ * them, as PaymentHood's merchant API takes it: it refuses a value written with more decimals than its currency has,
  * "1234.00" for JPY too. The table mirrors PaymentHood's own (CurrencyMinorUnits); every currency it does not name has two.
  */
 final class PaymentHoodCurrency

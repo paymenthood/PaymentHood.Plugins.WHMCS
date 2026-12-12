@@ -1,6 +1,6 @@
 <?php
 // Plain-PHP checks for amounts in their currency's own decimals (ISO 4217: JPY none, USD two, KWD three), which
-// PaymentHood's merchant API v2 holds a value to: "1234.00" of JPY is refused. What is sent (a payment, a renewal), what a
+// PaymentHood's merchant API holds a value to: "1234.00" of JPY is refused. What is sent (a payment, a renewal), what a
 // refund is checked and noted by, and what is read back and recorded (a capture, a refund) are each in their currency's
 // decimals; a fraction the currency can't hold is sent as it is, for PaymentHood to refuse, never rounded. No WHMCS and no
 // network: tests/support/fake-whmcs.php, and PaymentHood answered by a stand-in in this file.
@@ -9,7 +9,6 @@
 
 define('WHMCS', true);
 define('PAYMENTHOOD_API_URL', 'https://127.0.0.1:1');
-define('PAYMENTHOOD_CONSOLE_API_URL', 'https://127.0.0.1:1/api');
 define('PAYMENTHOOD_CONSOLE_URL', 'https://127.0.0.1:1');
 
 require __DIR__ . '/support/fake-whmcs.php';
@@ -35,7 +34,7 @@ function answer(int $status, $body): array
     return ['status' => $status, 'body' => is_string($body) ? $body : json_encode($body)];
 }
 
-/** A v2 payment in yen, as v2 answers it. */
+/** A payment in yen, as the merchant API answers it. */
 function yenPayment(string $paymentId, string $referenceId, string $status, array $more = []): array
 {
     return array_merge([
@@ -56,8 +55,8 @@ function yenCaptured(string $paymentId, string $referenceId, array $more = []): 
     return yenPayment($paymentId, $referenceId, 'captured', array_merge([
         'capturedAmount' => ['value' => '1234', 'currency' => 'JPY'],
         'readyForFulfillment' => true,
-        'gateway' => ['type' => 'Stripe', 'transactionId' => 'pi_1'],
-        'fees' => ['appFee' => ['value' => '12', 'currency' => 'JPY'], 'providerFee' => ['value' => '40', 'currency' => 'JPY'],
+        'provider' => ['type' => 'stripe', 'transactionId' => 'pi_1'],
+        'fees' => ['platformFee' => ['value' => '12', 'currency' => 'JPY'], 'providerFee' => ['value' => '40', 'currency' => 'JPY'],
             'net' => ['value' => '1182', 'currency' => 'JPY'], 'isProviderFeeActual' => true],
     ], $more));
 }
@@ -99,7 +98,7 @@ $calls = [];
 $answers = [];
 $payments = [];
 $refundsAnswer = answer(200, []);
-PaymentHoodV2::$transport = function (string $method, string $url, array $headers, ?string $body, int $timeout) use (&$calls, &$answers, &$payments, &$refundsAnswer) {
+PaymentHoodMerchantApi::$transport = function (string $method, string $url, array $headers, ?string $body, int $timeout) use (&$calls, &$answers, &$payments, &$refundsAnswer) {
     $calls[] = ['method' => $method, 'url' => $url, 'body' => $body];
     if ($answers !== null) {
         return array_shift($answers) ?? ['status' => 0, 'body' => '', 'error' => 'no answer lined up'];
@@ -176,31 +175,34 @@ $_SERVER['SCRIPT_FILENAME'] = '/var/www/whmcs/viewinvoice.php';
 $_POST = ['paymentmethod' => 'paymenthood'];
 $_GET = [];
 $sessionUrl = 'https://checkout-api.example.test/api/sessions/link';
-$opened = function (string $paymentId, string $referenceId) use ($sessionUrl): array {
+// The first payment of each currency reads the app's gateways in it: the visitor's session keeps the answer.
+$opened = function (string $paymentId, string $referenceId, string $currency) use ($sessionUrl): array {
     return [
         answer(200, ['payments' => []]),
+        answer(200, [['gatewayId' => 'g-' . $currency, 'name' => null, 'provider' => ['type' => 'stripe', 'name' => 'Stripe'],
+            'currency' => $currency, 'paymentMethodType' => 'card', 'canSaveMethods' => false, 'waysToPay' => ['card']]]),
         answer(201, yenPayment($paymentId, $referenceId, 'created')),
         answer(201, ['sessionId' => 'S1', 'paymentId' => $paymentId, 'url' => $sessionUrl, 'status' => 'open']),
     ];
 };
 
 invoice(42, 5, '1234.00');
-$reset($opened('06ABQ3Z1M8K2XJPY', '42'));
+$reset($opened('06ABQ3Z1M8K2XJPY', '42', 'JPY'));
 $page = PaymentHoodHandler::handleInvoice(['invoiceid' => 42, 'amount' => '1234.00', 'currency' => 'JPY', 'clientdetails' => ['userid' => 5]]);
 expectSame('a JPY invoice of 1234.00 sends "1234": JPY has no decimals, and PaymentHood refuses "1234.00"',
     [['value' => '1234', 'currency' => 'JPY'], true], [$postedAmount(), strpos($page, json_encode($sessionUrl)) !== false]);
 
 invoice(43, 6, '12.50');
-$reset($opened('06ABQ3Z1M8K2XUSD', '43'));
+$reset($opened('06ABQ3Z1M8K2XUSD', '43', 'USD'));
 PaymentHoodHandler::handleInvoice(['invoiceid' => 43, 'amount' => 12.5, 'currency' => 'USD', 'clientdetails' => ['userid' => 6]]);
 expectSame('a USD invoice of 12.5 sends "12.50"', ['value' => '12.50', 'currency' => 'USD'], $postedAmount());
 
 invoice(44, 5, '1234.56');
 $GLOBALS['paymenthoodTestAdminNotifications'] = [];
-$reset([answer(200, ['payments' => []]), answer(400, ['type' => 'https://paymenthood.com/developer/v2/#errors', 'status' => 400,
+$reset([answer(200, ['payments' => []]), answer(400, ['type' => 'https://paymenthood.com/developer/#errors', 'status' => 400,
     'code' => 'badRequest', 'detail' => "JPY takes no decimals: '1234.56' has 2.", 'traceId' => '00-abc'])]);
 $page = PaymentHoodHandler::handleInvoice(['invoiceid' => 44, 'amount' => '1234.56', 'currency' => 'JPY', 'clientdetails' => ['userid' => 5]]);
-$refused = logged('api_v2_refused');
+$refused = logged('api_refused');
 expectSame('a yen fraction (from tax) is sent as it is, never rounded to another amount: PaymentHood refuses it, the customer is told the payment '
     . 'could not start, and the admins hear PaymentHood\'s reason, as of any refusal',
     [['value' => '1234.56', 'currency' => 'JPY'], ['GET', 'POST'], true, true, "JPY takes no decimals: '1234.56' has 2."],
@@ -213,7 +215,7 @@ $_POST = [];
 echo "-- a renewal charges its balance in its currency's decimals\n";
 
 invoice(45, 5, '1234.00');
-$charge = new ReflectionMethod(PaymentHoodHandler::class, 'chargeRenewalV2');
+$charge = new ReflectionMethod(PaymentHoodHandler::class, 'chargeRenewal');
 $charge->setAccessible(true);
 $reset([answer(200, ['payments' => []]), answer(201, yenPayment('06ABQ3Z1RENEWJPY', '45', 'pending'))]);
 $result = $charge->invoke(null, 'app-live', 'ph_live_K1', 5, 45, '1234.00', 'JPY');
@@ -227,8 +229,8 @@ $reset([answer(200, $captured), answer(200, []), answer(201, ['refundId' => '06A
     'status' => 'succeeded', 'amount' => ['value' => '1234', 'currency' => 'JPY'], 'recorded' => false])]);
 $result = paymenthood_refund($refundParams);
 $sent = json_decode((string) ($calls[2]['body'] ?? ''), true);
-expectSame('WHMCS\'s refund of 1234.00 is the whole of a "1234" capture: refunded whole (v2 takes no amount: it refunds what was captured), '
-    . 'and noted in yen', ['success', ['reason' => 'WHMCS refund of invoice #42'], true],
+expectSame('WHMCS\'s refund of 1234.00 is the whole of a "1234" capture: refunded whole, with that whole in yen to make sure of it, '
+    . 'and noted in yen', ['success', ['amount' => ['value' => '1234', 'currency' => 'JPY'], 'reason' => 'WHMCS refund of invoice #42'], true],
     [$result['status'], array_diff_key((array) $sent, ['referenceId' => 0]),
         strpos((string) Capsule::$tables['tblinvoices'][42]->notes, 'Amount: 1234 JPY.') !== false]);
 
@@ -237,13 +239,95 @@ $result = paymenthood_refund(['amount' => '1000.00'] + $refundParams);
 expectSame('a part of it is refused before PaymentHood is asked, naming the whole in yen', ['error', 1, true],
     [$result['status'], count($calls), strpos($result['rawdata'], 'PaymentHood refunds a payment whole: 1234 JPY.') !== false]);
 
+$reset([answer(200, $captured)]);
+$result = paymenthood_refund(['amount' => '1234.40'] + $refundParams);
+expectSame('and so is 1234.40, which is no amount of yen: never rounded to the whole', ['error', 1, true],
+    [$result['status'], count($calls), strpos($result['rawdata'], 'PaymentHood refunds a payment whole: 1234 JPY.') !== false]);
+
+$reset([answer(200, $captured), answer(200, []), answer(201, ['refundId' => '06ABR2JPY', 'paymentId' => '06ABQ3Z1M8K2XJPY',
+    'status' => 'succeeded', 'amount' => ['value' => '1234', 'currency' => 'JPY'], 'recorded' => false])]);
+Capsule::$tables['tblinvoices'][42]->notes = '';
+$result = paymenthood_refund(['amount' => 1233.9999999999998] + $refundParams);
+expectSame('a float\'s noise is the whole it stands for', ['success', ['value' => '1234', 'currency' => 'JPY']],
+    [$result['status'], json_decode((string) ($calls[2]['body'] ?? ''), true)['amount'] ?? null]);
+
+echo "-- a refund of a KWD payment, to its third decimal\n";
+
+/** A payment in Kuwaiti dinars captured to its third decimal, as the merchant API answers it. */
+function kwdCaptured(string $paymentId, string $referenceId, string $captured): array
+{
+    return yenPayment($paymentId, $referenceId, 'captured', [
+        'amount' => ['value' => $captured, 'currency' => 'KWD'],
+        'capturedAmount' => ['value' => $captured, 'currency' => 'KWD'],
+        'readyForFulfillment' => true,
+        'provider' => ['type' => 'stripe', 'transactionId' => 'pi_2'],
+        'fees' => ['platformFee' => ['value' => '0.125', 'currency' => 'KWD'], 'providerFee' => ['value' => '0.250', 'currency' => 'KWD'],
+            'net' => ['value' => '9.629', 'currency' => 'KWD'], 'isProviderFeeActual' => true],
+    ]);
+}
+
+invoice(48, 5, '10.00');
+$captured = kwdCaptured('06ABQ3Z1M8K2XKWD', '48', '10.004');
+$refundParams = ['invoiceid' => 48, 'transid' => '06ABQ3Z1M8K2XKWD', 'amount' => '10.00', 'currency' => 'KWD', 'clientdetails' => ['userid' => 5]];
+$reset([answer(200, $captured)]);
+$result = paymenthood_refund($refundParams);
+expectSame('WHMCS\'s refund of 10.000 is no refund of a 10.004 capture, which PaymentHood would refund whole: refused before PaymentHood is asked, '
+    . 'naming the whole to its last decimal', ['error', 1, true],
+    [$result['status'], count($calls), strpos($result['rawdata'], 'PaymentHood refunds a payment whole: 10.004 KWD.') !== false]);
+
+$reset([answer(200, $captured), answer(200, []), answer(201, ['refundId' => '06ABR1KWD', 'paymentId' => '06ABQ3Z1M8K2XKWD',
+    'status' => 'succeeded', 'amount' => ['value' => '10.004', 'currency' => 'KWD'], 'recorded' => false])]);
+$result = paymenthood_refund(['amount' => '10.004'] + $refundParams);
+expectSame('a refund of 10.004 is the whole: sent with it, to make sure of it, and noted to its last decimal',
+    ['success', ['value' => '10.004', 'currency' => 'KWD'], true],
+    [$result['status'], json_decode((string) ($calls[2]['body'] ?? ''), true)['amount'] ?? null,
+        strpos((string) Capsule::$tables['tblinvoices'][48]->notes, 'Amount: 10.004 KWD.') !== false]);
+
+echo "-- fees and captures matched in their currency's decimals\n";
+
+expectSame('a payment\'s fees are totalled in their currency\'s decimals: 0.125 + 0.250 KWD is 0.375, 12 + 40 JPY is 52',
+    [0.375, 52.0], [PaymentHoodMerchantApi::view($captured)['fee'], PaymentHoodMerchantApi::view(yenCaptured('P', '1'))['fee']]);
+
+invoice(49, 5, '10.00');
+Capsule::table('tblaccounts')->insert(['gateway' => 'paymenthood', 'invoiceid' => 49, 'transid' => '3149', 'amountin' => '10.000',
+    'fees' => '0.00', 'amountout' => '0.00']);
+$recorded = function (array $payment): bool {
+    return PaymentHoodInvoice::isPaymentRecorded((int) $payment['referenceId'], PaymentHoodMerchantApi::view($payment));
+};
+expectSame('a capture recorded before 1.5.0 under its number matches a payment\'s to the last decimal: 10.000 is not a 10.004 KWD capture, '
+    . 'but is a 10.000 one; WHMCS\'s 1234.00 is a 1234 JPY one',
+    [false, true, true], [$recorded(kwdCaptured('P49', '49', '10.004')), $recorded(kwdCaptured('P49', '49', '10.000')),
+        (function () use ($recorded) {
+            invoice(50, 5, '1234.00');
+            Capsule::table('tblaccounts')->insert(['gateway' => 'paymenthood', 'invoiceid' => 50, 'transid' => '3150',
+                'amountin' => '1234.00', 'fees' => '0.00', 'amountout' => '0.00']);
+            return $recorded(yenCaptured('P50', '50'));
+        })()]);
+
+$isForInvoiceNow = new ReflectionMethod(PaymentHoodHandler::class, 'isForInvoiceNow');
+$isForInvoiceNow->setAccessible(true);
+$forNow = function (string $value, string $currency, $amount) use ($isForInvoiceNow): bool {
+    return $isForInvoiceNow->invoke(null, ['amount' => $value, 'currency' => $currency], ['amount' => $amount, 'currency' => $currency]);
+};
+expectSame('an open payment asks what the invoice asks to the last decimal: 10.004 KWD is not an invoice of 10.00, 10.000 is; 1234 JPY is 1234.00',
+    [false, true, true, false], [$forNow('10.004', 'KWD', '10.00'), $forNow('10.000', 'KWD', '10.00'), $forNow('1234', 'JPY', '1234.00'),
+        $forNow('1234', 'JPY', '1234.40')]);
+
+$mismatch = function (string $captured, string $currency, string $balance): bool {
+    return PaymentHoodHandler::evaluateCapturedPayment(['status' => 'Unpaid', 'balance' => $balance, 'currencycode' => $currency],
+        ['amount' => $captured, 'currency' => $currency, 'capturedAmount' => $balance])['amountMismatch'];
+};
+expectSame('a capture differs from the balance by more than one of its currency\'s minor units: 10.004 KWD of 10.00 does, 10.001 does not; '
+    . '1236 JPY of 1234 does, 1235 does not', [true, false, true, false],
+    [$mismatch('10.004', 'KWD', '10.00'), $mismatch('10.001', 'KWD', '10.00'), $mismatch('1236', 'JPY', '1234.00'), $mismatch('1235', 'JPY', '1234.00')]);
+
 echo "-- a JPY payment read back\n";
 
 $GLOBALS['paymenthoodTestLocalApi'] = 'paymenthoodFakeApi';
 $reset(null);
 invoice(46, 5, '1234.00');
 $payments['P46'] = yenCaptured('P46', '46');
-$result = PaymentHoodInvoice::apply(46, 'app-live', PaymentHoodV2::view($payments['P46']), PaymentHoodInvoice::SOURCE_EVENT);
+$result = PaymentHoodInvoice::apply(46, 'app-live', PaymentHoodMerchantApi::view($payments['P46']), PaymentHoodInvoice::SOURCE_EVENT);
 expectSame('a capture read back as "1234" of JPY is recorded on its invoice of 1234.00 as paid in full, its fee (12 + 40) with it, its order accepted',
     [['processed' => true, 'outcome' => 'paymentsuccess'], [['P46', '1234.00', '52.00', '0.00']], 'Paid', 'Active'],
     [$result, ledger(46), Capsule::$tables['tblinvoices'][46]->status, Capsule::$tables['tblorders'][246]->status]);
@@ -252,14 +336,14 @@ expectSame('and is no amount mismatch', [], logged('callback_captured_amount_mis
 $payments['P46'] = yenCaptured('P46', '46', ['refundedAmount' => ['value' => '1234', 'currency' => 'JPY'], 'readyForFulfillment' => false]);
 $refundsAnswer = answer(200, [['refundId' => 'R46', 'status' => 'succeeded', 'amount' => ['value' => '1234', 'currency' => 'JPY'],
     'createTime' => gmdate('Y-m-d\TH:i:s\Z', time() - 3600)]]);
-$result = PaymentHoodInvoice::apply(46, 'app-live', PaymentHoodV2::view($payments['P46']), PaymentHoodInvoice::SOURCE_EVENT);
+$result = PaymentHoodInvoice::apply(46, 'app-live', PaymentHoodMerchantApi::view($payments['P46']), PaymentHoodInvoice::SOURCE_EVENT);
 expectSame('its refund read back as "1234" is a refund in full of the 1234.00 invoice: marked Refunded, and booked as 1234 out',
     [true, 'Refunded', ['R46', '0.00', '0.00', '1234']],
     [$result['processed'], Capsule::$tables['tblinvoices'][46]->status, ledger(46)[1] ?? null]);
 
 invoice(47, 5, '1234.00');
 $payments['P47'] = yenCaptured('P47', '47', ['refundedAmount' => ['value' => '234', 'currency' => 'JPY'], 'readyForFulfillment' => false]);
-PaymentHoodInvoice::apply(47, 'app-live', PaymentHoodV2::view($payments['P47']), PaymentHoodInvoice::SOURCE_EVENT);
+PaymentHoodInvoice::apply(47, 'app-live', PaymentHoodMerchantApi::view($payments['P47']), PaymentHoodInvoice::SOURCE_EVENT);
 expectSame('one refunded in part before WHMCS recorded it is noted in yen, as PaymentHood tells it', [true, [], 'Unpaid'],
     [strpos((string) Capsule::$tables['tblinvoices'][47]->notes, 'PaymentHood payment P47, refunded in part: paid 1234 JPY, refunded 234 JPY.') !== false,
         ledger(47), Capsule::$tables['tblinvoices'][47]->status]);

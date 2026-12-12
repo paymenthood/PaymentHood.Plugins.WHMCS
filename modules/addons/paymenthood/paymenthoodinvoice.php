@@ -23,8 +23,8 @@ if (!defined("WHMCS")) {
  *
  * An invoice is bound to the PaymentHood app it records (paymenthood_app_id), which a payment's start writes (bindApp()):
  * another app's payment changes nothing of it. A refund changes an invoice only where WHMCS recorded the capture of the
- * refunded payment: by its id, or, for a capture recorded before the store moved to the merchant API's version 2 (under
- * the number version 1 gave its payment), by the invoice's reference, which every payment acted on here names.
+ * refunded payment: by its id, or, for a capture recorded before 1.5.0 (under the number PaymentHood's earlier API gave
+ * its payment), by the invoice's reference, which every payment acted on here names.
  */
 final class PaymentHoodInvoice
 {
@@ -68,7 +68,8 @@ final class PaymentHoodInvoice
     /**
      * Applies a payment's state to its invoice: the payment as it is when the invoice's lock is taken, read again by its id.
      *
-     * @param array $payment PaymentHoodV2::view(), the read of the payment's path; its id names the payment to read again.
+     * @param array $payment PaymentHoodMerchantApi::view(), the read of the payment's path; its id names the payment to read
+     *                       again.
      * @param string $source One of the SOURCE_ constants.
      * @return array{processed: bool, outcome: string} processed is false where a step did not go through (the invoice's
      *     lock, an answer of WHMCS, the database) and a later try may; outcome is the page the customer's return shows.
@@ -105,7 +106,7 @@ final class PaymentHoodInvoice
         return is_string($value) ? trim($value) : '';
     }
 
-    /** The reference a refund started from WHMCS has (paymenthood_refundV2()): WHMCS books such a refund itself. */
+    /** The reference a refund started from WHMCS has (paymenthood_refundPayment()): WHMCS books such a refund itself. */
     public static function refundReferencePrefix(int $invoiceId): string
     {
         return 'invoice-' . $invoiceId . '-refund-';
@@ -119,7 +120,7 @@ final class PaymentHoodInvoice
      * reference with its refund whatever became of it, so an ended one would answer every later try. Then the next. The
      * capture is named by a digest of its transaction, as its id and the invoice's would pass the reference's 40 characters.
      *
-     * @param array[] $refunds The payment's refunds (PaymentHoodV2::refunds()).
+     * @param array[] $refunds The payment's refunds (PaymentHoodMerchantApi::refunds()).
      */
     public static function refundReference(int $invoiceId, string $transactionId, array $refunds): string
     {
@@ -197,7 +198,7 @@ final class PaymentHoodInvoice
 
         $latest = 0;
         foreach ($matches[1] as $time) {
-            $latest = max($latest, $time !== '' ? (int) PaymentHoodV2::utcTime($time) : 0);
+            $latest = max($latest, $time !== '' ? (int) PaymentHoodMerchantApi::utcTime($time) : 0);
         }
 
         return $latest;
@@ -271,7 +272,7 @@ final class PaymentHoodInvoice
     }
 
     /**
-     * Binds the invoice to the v2 app a payment of it is opened or charged in, before its customer can pay it: that
+     * Binds the invoice to the app a payment of it is opened or charged in, before its customer can pay it: that
      * app's payments act on it from then on, the other app's do not (the mode in use changed since an earlier try). The
      * other app's payment and provider it named are dropped with it, as the admin's links name an app and its payment
      * together. Under the invoice's lock; false where it was not written (logged), and the payment is then not started.
@@ -347,6 +348,10 @@ final class PaymentHoodInvoice
             return self::notActedOn($invoiceId, $payment, $source);
         }
 
+        // The providers' names read now, where PaymentHood's list is to be read again, so the payment's read under the
+        // lock names its provider with no call: the lock's other waiters give up after 10 seconds.
+        PaymentHoodMerchantApi::providerNames();
+
         // Another request works on the invoice (the event and the customer's return usually come together), or the lock
         // is not to be had now: nothing is done, and a later callback applies the payment.
         if (!PaymentHoodHandler::acquireInvoiceLock($invoiceId)) {
@@ -386,19 +391,19 @@ final class PaymentHoodInvoice
 
     /**
      * The payment read again by its id, with its app's key, under the invoice's lock, and taken as a first read is
-     * (PaymentHoodV2::takeEvent(), PaymentHoodV2::findPayment()): the payment of that id, in a status this plugin acts on,
-     * of this invoice's reference. Its read is given LOCKED_READ_TIMEOUT. Null where it was not so (logged): no current key
+     * (PaymentHoodMerchantApi::takeEvent(), PaymentHoodMerchantApi::findPayment()): the payment of that id, in a status this
+     * plugin acts on, of this invoice's reference. Its read is given LOCKED_READ_TIMEOUT. Null where it was not so (logged): no current key
      * of its app, no answer in time, a refusal, an answer that is no payment, another payment's or another invoice's, or a
      * status this plugin does not know. The payment is then not processed, and a later callback applies it.
      */
     private static function readAgain(int $invoiceId, string $appId, string $paymentId, string $source): ?array
     {
-        $key = PaymentHoodV2::appKey($appId);
-        $reply = PaymentHoodV2::isKey($key)
-            ? PaymentHoodV2::call('GET', $appId, $key, ['payments', $paymentId], [], null, PaymentHoodV2::LOCKED_READ_TIMEOUT)
+        $key = PaymentHoodMerchantApi::appKey($appId);
+        $reply = PaymentHoodMerchantApi::isKey($key)
+            ? PaymentHoodMerchantApi::call('GET', $appId, $key, ['payments', $paymentId], [], null, PaymentHoodMerchantApi::LOCKED_READ_TIMEOUT)
             : null;
         $json = $reply !== null && $reply['status'] === 200 && is_array($reply['json']) ? $reply['json'] : null;
-        $payment = $json !== null ? PaymentHoodV2::view($json) : null;
+        $payment = $json !== null ? PaymentHoodMerchantApi::view($json) : null;
         if ($payment !== null && $payment['paymentId'] === $paymentId && $payment['actionable']
             && ($json['referenceId'] ?? null) === (string) $invoiceId) {
             return $payment;
@@ -449,7 +454,7 @@ final class PaymentHoodInvoice
             return self::result(true, self::OUTCOME_PENDING);
         }
 
-        // A number is a payment version 1 recorded: the invoice's payment is then the one of its reference, whatever its id.
+        // A number is a payment recorded before 1.5.0: the invoice's payment is then the one of its reference, whatever its id.
         $recordedPaymentId = self::customField($invoiceId, 'paymenthood_payment_id');
         $isRecordedPayment = $recordedPaymentId === '' || $recordedPaymentId === $paymentId || ctype_digit($recordedPaymentId);
         $isSettled = in_array($invoice['status'], ['Paid', 'Refunded'], true);
@@ -472,7 +477,7 @@ final class PaymentHoodInvoice
         ]);
 
         // Captured, not to be recorded as it is (refunded, or not ready to fulfil), and its capture not recorded as the client
-        // area takes it (isPaymentRecorded(): a capture version 1 recorded of another amount is another payment's): an
+        // area takes it (isPaymentRecorded(): a capture recorded before 1.5.0 of another amount is another payment's): an
         // invoice's still to be paid (applyUnrecorded()); or the reversal of one this module cancelled for this payment, whose
         // pending orders a later read cancels where its first cancel did not go through. An invoice an admin cancelled by
         // hand is never touched.
@@ -620,13 +625,13 @@ final class PaymentHoodInvoice
     }
 
     /**
-     * What a captured payment's notes name, each amount written one way (PaymentHoodV2::normalizeMoney()): what it took,
-     * what went back where anything did, its dispute, and its review hold where its state does not say it already.
+     * What a captured payment's notes name, each amount written one way (PaymentHoodMerchantApi::normalizeMoney()): what it
+     * took, what went back where anything did, its dispute, and its review hold where its state does not say it already.
      */
     private static function factsOf(array $payment): string
     {
         $facts = 'paid ' . self::moneyText($payment['capturedAmount'] ?? null, $payment['capturedCurrency'] ?? null);
-        if (PaymentHoodV2::compareMoney($payment['refundedAmount'] ?? null, '0') === 1) {
+        if (PaymentHoodMerchantApi::compareMoney($payment['refundedAmount'] ?? null, '0') === 1) {
             $facts .= ', refunded ' . self::moneyText($payment['refundedAmount'] ?? null, $payment['refundedCurrency'] ?? null);
         }
 
@@ -661,18 +666,18 @@ final class PaymentHoodInvoice
      */
     private static function moneyText($value, $currency): string
     {
-        $amount = PaymentHoodV2::normalizeMoney($value);
+        $amount = PaymentHoodMerchantApi::normalizeMoney($value);
         if ($amount === null) {
             return '(an amount PaymentHood did not tell)';
         }
 
         $code = is_string($currency) ? strtoupper(trim($currency)) : '';
-        return $code !== '' ? PaymentHoodV2::money($amount, $code) . ' ' . $code : $amount;
+        return $code !== '' ? PaymentHoodMerchantApi::money($amount, $code) . ' ' . $code : $amount;
     }
 
     /**
      * How a captured payment's money went back, for its notes: refunded in full, its dispute lost, or both; '' for a
-     * payment whose money did not (PaymentHoodV2::view()'s isReversed).
+     * payment whose money did not (PaymentHoodMerchantApi::view()'s isReversed).
      */
     private static function reversal(array $payment): string
     {
@@ -753,12 +758,12 @@ final class PaymentHoodInvoice
 
     /**
      * Whether what the invoice was paid is this payment's capture alone: no credit was applied, and its one incoming
-     * transaction is this payment's, by its id, or by a number version 1 gave it where it is recorded under no id of its own
-     * and the number's amount is its captured amount (as isPaymentRecorded() takes it). Any other transaction is another
-     * payment's, a number of version 1 too. Only then does the payment's refund in full refund the invoice. A database
-     * error is let out.
+     * transaction is this payment's, by its id, or by a number PaymentHood's earlier API gave it where it is recorded under
+     * no id of its own and the number's amount is its captured amount (as isPaymentRecorded() takes it). Any other
+     * transaction is another payment's, a number of the earlier API too. Only then does the payment's refund in full refund
+     * the invoice. A database error is let out.
      *
-     * @param array $payment PaymentHoodV2::view()
+     * @param array $payment PaymentHoodMerchantApi::view()
      */
     private static function isPaidByPaymentAlone(int $invoiceId, array $payment): bool
     {
@@ -774,8 +779,8 @@ final class PaymentHoodInvoice
 
         $transactionId = (string) $rows[0]->transid;
         return $transactionId === (string) $payment['paymentId']
-            || (ctype_digit($transactionId) && is_numeric($payment['capturedAmount'] ?? null)
-                && round((float) $rows[0]->amountin, 2) === round((float) $payment['capturedAmount'], 2));
+            || (ctype_digit($transactionId) && is_string($payment['capturedCurrency'] ?? null)
+                && PaymentHoodMerchantApi::isSameAmount($rows[0]->amountin, $payment['capturedAmount'] ?? null, $payment['capturedCurrency']));
     }
 
     /**
@@ -820,15 +825,15 @@ final class PaymentHoodInvoice
             ], [
                 '_result' => "Transaction #$paymentId is already recorded in WHMCS. Duplicate callback ignored.",
             ]);
-        } elseif (self::isRecordedByV1Number($invoiceId, $amount)) {
-            // Recorded before the store moved to version 2, under the number version 1 gave it: read now by its id, it is
-            // the same payment.
-            PaymentHoodHandler::safeLogModuleCall('callback_captured_recorded_by_v1', [
+        } elseif (self::isRecordedUnderNumber($invoiceId, $amount, $currency)) {
+            // Recorded before 1.5.0, under the number PaymentHood's earlier API gave it: read now by its id, it is the same
+            // payment.
+            PaymentHoodHandler::safeLogModuleCall('callback_captured_recorded_under_number', [
                 'invoiceId' => $invoiceId,
                 'transactionId' => $paymentId,
                 'source' => $source,
             ], [
-                '_result' => 'The invoice has a PaymentHood capture of this amount recorded by version 1: not recorded again.',
+                '_result' => 'The invoice has a PaymentHood capture of this amount recorded before 1.5.0, under its number: not recorded again.',
             ]);
         } elseif ($decision['reason'] === 'already_paid') {
             PaymentHoodHandler::safeLogModuleCall('callback_captured_invoice_already_paid', [
@@ -927,7 +932,7 @@ final class PaymentHoodInvoice
         // Refunded is a paid invoice's end alone: an unpaid one whose installment went back is due again, and a cancelled
         // one stays cancelled. Its payment's capture covered its total, and was all it was paid.
         $isInFull = !empty($payment['isRefundedInFull']);
-        $coversTotal = PaymentHoodV2::compareMoney($payment['capturedAmount'] ?? null, (string) ($invoice['total'] ?? ''));
+        $coversTotal = PaymentHoodMerchantApi::compareMoney($payment['capturedAmount'] ?? null, (string) ($invoice['total'] ?? ''));
         $update = [];
         if ($isInFull && $invoice['status'] === 'Paid' && $coversTotal !== null && $coversTotal >= 0
             && self::isPaidByPaymentAlone($invoiceId, $payment)) {
@@ -958,12 +963,12 @@ final class PaymentHoodInvoice
      */
     private static function bookRefunds(int $invoiceId, string $appId, array $payment, array $invoice): bool
     {
-        if (PaymentHoodV2::moneyValue($payment['raw']['refundedAmount'] ?? null) <= 0) {
+        if (PaymentHoodMerchantApi::moneyValue($payment['raw']['refundedAmount'] ?? null) <= 0) {
             return true;
         }
 
         $paymentId = (string) $payment['paymentId'];
-        $refunds = PaymentHoodV2::refunds($appId, PaymentHoodV2::appKey($appId), $paymentId);
+        $refunds = PaymentHoodMerchantApi::refunds($appId, PaymentHoodMerchantApi::appKey($appId), $paymentId);
         if ($refunds === null) {
             return false;
         }
@@ -976,14 +981,14 @@ final class PaymentHoodInvoice
         $succeeded = 0;
         $processed = self::noteFailedBookings($invoiceId, $invoice, $refunds);
 
-        // A refund booked before the store moved to version 2 (WHMCS's own, its transaction named by version 1's answer), or
+        // A refund booked before 1.5.0 (WHMCS's own, its transaction named by the answer of PaymentHood's earlier API), or
         // one an admin added by hand, is in the ledger under an id no refund of this list has. Each such outgoing row stands
-        // for one refund, the oldest first, whatever its amount: version 1 refunded a payment whole, while WHMCS booked what
-        // the admin had typed. That refund is not booked a second time; an amount that differs is logged for an admin. A row
-        // under a v2 refund's id is that refund's, another payment's of the invoice, and stands for none of these. A
-        // database error is let out: the payment is applied again later.
+        // for one refund, the oldest first, whatever its amount: the earlier API refunded a payment whole, while WHMCS booked
+        // what the admin had typed. That refund is not booked a second time; an amount that differs is logged for an admin.
+        // A row under a refund's short id is that refund's, another payment's of the invoice, and stands for none of these.
+        // A database error is let out: the payment is applied again later.
         usort($refunds, function (array $a, array $b): int {
-            return (int) PaymentHoodV2::utcTime($a['createTime'] ?? null) <=> (int) PaymentHoodV2::utcTime($b['createTime'] ?? null);
+            return (int) PaymentHoodMerchantApi::utcTime($a['createTime'] ?? null) <=> (int) PaymentHoodMerchantApi::utcTime($b['createTime'] ?? null);
         });
         $listedIds = [];
         foreach ($refunds as $refund) {
@@ -994,7 +999,7 @@ final class PaymentHoodInvoice
         $bookedBefore = [];
         foreach (Capsule::table('tblaccounts')->where('invoiceid', $invoiceId)->where('gateway', PaymentHoodHandler::PAYMENTHOOD_GATEWAY)
                      ->where('amountout', '>', 0)->orderBy('id', 'asc')->get() as $row) {
-            if (!in_array((string) $row->transid, $listedIds, true) && !PaymentHoodV2::isShortId((string) $row->transid)) {
+            if (!in_array((string) $row->transid, $listedIds, true) && !PaymentHoodMerchantApi::isShortId((string) $row->transid)) {
                 $bookedBefore[] = $row;
             }
         }
@@ -1020,7 +1025,7 @@ final class PaymentHoodInvoice
             // its answer was lost, or the request that claimed it ended without WHMCS's write. One whose time PaymentHood
             // did not tell is booked: the ledger and the claim keep a refund booked once whoever comes first.
             if (strncmp($reference, $prefix, strlen($prefix)) === 0) {
-                $made = PaymentHoodV2::utcTime($refund['createTime'] ?? null);
+                $made = PaymentHoodMerchantApi::utcTime($refund['createTime'] ?? null);
                 if (self::isClaimHeld($notes, $refundId, $now) || ($made !== null && $now - $made < self::REFUND_ANSWER_SECONDS)) {
                     PaymentHoodHandler::safeLogModuleCall('callback_refund_answer_awaited', ['invoiceId' => $invoiceId], [
                         'paymentId' => $paymentId,
@@ -1035,17 +1040,17 @@ final class PaymentHoodInvoice
             $amount = $refund['amount'] ?? null;
             if ($bookedBefore !== []) {
                 $row = array_shift($bookedBefore);
-                $differs = round(abs((float) $row->amountout - PaymentHoodV2::moneyValue($amount)), 2) >= 0.01
-                    || strtoupper(trim((string) ($amount['currency'] ?? ''))) !== $invoiceCurrency;
+                $differs = strtoupper(trim((string) ($amount['currency'] ?? ''))) !== $invoiceCurrency
+                    || !PaymentHoodMerchantApi::isSameAmount($row->amountout, $amount['value'] ?? null, $invoiceCurrency);
                 PaymentHoodHandler::safeLogModuleCall('callback_refund_booked_before', [
                     'invoiceId' => $invoiceId,
-                    '_note' => $differs ? "ATTENTION: refund $refundId of invoice #$invoiceId is taken as the one WHMCS booked before the store moved to version 2 ({$row->transid}), whose amount or currency differs: check the invoice's transactions." : null,
+                    '_note' => $differs ? "ATTENTION: refund $refundId of invoice #$invoiceId is taken as the one WHMCS booked before 1.5.0, or an admin by hand ({$row->transid}), whose amount or currency differs: check the invoice's transactions." : null,
                 ], [
                     'refundId' => $refundId,
                     'bookedAs' => (string) $row->transid,
                     'bookedAmount' => (string) $row->amountout,
                     'refundAmount' => $amount['value'] ?? null,
-                    '_result' => 'A transaction booked before the move stands for this refund: not booked again.',
+                    '_result' => 'A transaction booked before 1.5.0, or by hand, stands for this refund: not booked again.',
                 ]);
                 continue;
             }
@@ -1069,7 +1074,7 @@ final class PaymentHoodInvoice
                 'invoiceid' => $invoiceId,
                 'transid' => $refundId,
                 'description' => 'Refund via PaymentHood (payment ' . $paymentId . ')',
-                'amountout' => PaymentHoodV2::money(PaymentHoodV2::moneyValue($amount), $currency),
+                'amountout' => PaymentHoodMerchantApi::money(PaymentHoodMerchantApi::moneyValue($amount), $currency),
                 'allowduplicatetransid' => true,
             ]);
             $row = $added !== null ? self::bookedRefund($invoiceId, $refundId) : null;
@@ -1104,7 +1109,7 @@ final class PaymentHoodInvoice
             ->orderBy('id', 'asc')->first();
     }
 
-    /** The invoice's ledger row of the payment's capture: by its id, else one version 1 recorded (its number); 0 for none. */
+    /** The invoice's ledger row of the payment's capture: by its id, else one recorded before 1.5.0 (its number); 0 for none. */
     private static function captureRowId(int $invoiceId, string $paymentId): int
     {
         $byNumber = 0;
@@ -1138,7 +1143,7 @@ final class PaymentHoodInvoice
      * provider may refuse it or roll it back after. WHMCS keeps no undo of a refund, so the invoice notes each once and the
      * module log tells an admin to reverse it by hand. False where the note was not written.
      *
-     * @param array[] $refunds The payment's refunds (PaymentHoodV2::refunds()).
+     * @param array[] $refunds The payment's refunds (PaymentHoodMerchantApi::refunds()).
      */
     private static function noteFailedBookings(int $invoiceId, array $invoice, array $refunds): bool
     {
@@ -1176,7 +1181,7 @@ final class PaymentHoodInvoice
             return true;
         }
 
-        $refunds = PaymentHoodV2::refunds($appId, PaymentHoodV2::appKey($appId), $paymentId);
+        $refunds = PaymentHoodMerchantApi::refunds($appId, PaymentHoodMerchantApi::appKey($appId), $paymentId);
         $invoice = $refunds !== null ? self::readInvoice($invoiceId) : null;
         return $invoice !== null && self::noteFailedBookings($invoiceId, $invoice, $refunds);
     }
@@ -1348,7 +1353,7 @@ final class PaymentHoodInvoice
         return $captures;
     }
 
-    /** Whether WHMCS recorded the payment's capture on the invoice: by its id, or a capture version 1 recorded (its number). */
+    /** Whether WHMCS recorded the payment's capture on the invoice: by its id, or a capture recorded before 1.5.0 (its number). */
     private static function isCaptureRecorded(int $invoiceId, string $paymentId): bool
     {
         foreach (self::captures($invoiceId) as $capture) {
@@ -1363,10 +1368,10 @@ final class PaymentHoodInvoice
 
     /**
      * Whether WHMCS recorded a captured payment on the invoice, as apply() takes it: by its id, or, once the payment tells
-     * its captured amount and currency, a capture of that amount recorded before the store moved to version 2, under the
-     * number version 1 gave it. A database error is let out.
+     * its captured amount and currency, a capture of that amount recorded before 1.5.0, under the number PaymentHood's
+     * earlier API gave it. A database error is let out.
      *
-     * @param array $payment PaymentHoodV2::view()
+     * @param array $payment PaymentHoodMerchantApi::view()
      */
     public static function isPaymentRecorded(int $invoiceId, array $payment): bool
     {
@@ -1379,7 +1384,7 @@ final class PaymentHoodInvoice
         $captured = $payment['capturedAmount'] ?? null;
         $currency = $payment['capturedCurrency'] ?? null;
         return is_numeric($captured) && is_string($currency) && trim($currency) !== ''
-            && self::isRecordedByV1Number($invoiceId, $captured);
+            && self::isRecordedUnderNumber($invoiceId, $captured, $currency);
     }
 
     /**
@@ -1395,7 +1400,7 @@ final class PaymentHoodInvoice
      *   was sent to pay another way, or its capture is recorded on the invoice (isPaymentRecorded(), as apply() takes it).
      * A database error is let out.
      *
-     * @param array $payment PaymentHoodV2::view()
+     * @param array $payment PaymentHoodMerchantApi::view()
      */
     public static function standing(int $invoiceId, array $payment): string
     {
@@ -1426,7 +1431,7 @@ final class PaymentHoodInvoice
      * cancelled yet; or of a renewal's whose failure is not noted, or whose dispute lost is not told; or of an invoice not
      * to be cancelled, not told. A database error is let out.
      *
-     * @param array $payment PaymentHoodV2::view()
+     * @param array $payment PaymentHoodMerchantApi::view()
      */
     public static function needsApplying(int $invoiceId, array $payment): bool
     {
@@ -1452,11 +1457,14 @@ final class PaymentHoodInvoice
         return self::isCancellable($invoiceId) || !$isTold;
     }
 
-    /** Whether version 1 recorded a capture of this amount on the invoice, under its number. */
-    private static function isRecordedByV1Number(int $invoiceId, $amount): bool
+    /**
+     * Whether a capture of this amount (as the merchant API gives it) was recorded on the invoice before 1.5.0, under its
+     * number: the same to the currency's last decimal.
+     */
+    private static function isRecordedUnderNumber(int $invoiceId, $amount, string $currency): bool
     {
         foreach (self::captures($invoiceId) as $capture) {
-            if (ctype_digit((string) $capture->transid) && round((float) $capture->amountin, 2) === round((float) $amount, 2)) {
+            if (ctype_digit((string) $capture->transid) && PaymentHoodMerchantApi::isSameAmount($capture->amountin, $amount, $currency)) {
                 return true;
             }
         }

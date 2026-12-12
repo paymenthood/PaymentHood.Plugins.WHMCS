@@ -107,10 +107,10 @@ function mails(): int
     }));
 }
 
-/** A v2 payment, as v2 answers it, seen as the plugin acts on it. */
+/** A payment, as the merchant API answers it, seen as the plugin acts on it. */
 function payment(string $paymentId, string $status, array $more = []): array
 {
-    return PaymentHoodV2::view(array_merge([
+    return PaymentHoodMerchantApi::view(array_merge([
         'paymentId' => $paymentId,
         'referenceId' => '1',
         'status' => $status,
@@ -127,8 +127,8 @@ function captured(string $paymentId, array $more = []): array
     return payment($paymentId, 'captured', array_merge([
         'capturedAmount' => ['value' => '10.00', 'currency' => 'USD'],
         'readyForFulfillment' => true,
-        'gateway' => ['type' => 'Stripe', 'transactionId' => 'pi_1'],
-        'fees' => ['appFee' => ['value' => '0.10', 'currency' => 'USD'], 'providerFee' => ['value' => '0.59', 'currency' => 'USD'],
+        'provider' => ['type' => 'stripe', 'transactionId' => 'pi_1'],
+        'fees' => ['platformFee' => ['value' => '0.10', 'currency' => 'USD'], 'providerFee' => ['value' => '0.59', 'currency' => 'USD'],
             'net' => ['value' => '9.31', 'currency' => 'USD'], 'isProviderFeeActual' => true],
     ], $more));
 }
@@ -144,7 +144,7 @@ function refund(string $refundId, string $status, array $more = []): array
     return array_merge(['refundId' => $refundId, 'status' => $status, 'amount' => ['value' => '10.00', 'currency' => 'USD']], $more);
 }
 
-/** A time as v2 gives it (UTC), so many seconds ago. */
+/** A time as the merchant API gives it (UTC), so many seconds ago. */
 function ago(int $seconds): string
 {
     return gmdate('Y-m-d\TH:i:s\Z', time() - $seconds);
@@ -207,7 +207,7 @@ $payments = [];
 $paymentReply = null;
 $onRead = null;
 $refundsAnswer = ['status' => 200, 'body' => '[]'];
-PaymentHoodV2::$transport = function (string $method, string $url, array $headers, ?string $body, int $timeout) use (&$calls, &$timeouts, &$payments, &$paymentReply, &$onRead, &$refundsAnswer) {
+PaymentHoodMerchantApi::$transport = function (string $method, string $url, array $headers, ?string $body, int $timeout) use (&$calls, &$timeouts, &$payments, &$paymentReply, &$onRead, &$refundsAnswer) {
     $calls[] = [$method, $url, $headers[0]];
     $timeouts[] = $timeout;
     if (preg_match('~/payments/([^/?]+)\z~', $url, $match) === 1) {
@@ -311,21 +311,22 @@ expectSame('every pending order of a paid invoice is accepted, not one', ['Activ
 
 invoice(161);
 $result = apply(161, payment('P161', 'captured', ['readyForFulfillment' => true]));
-expectSame('a v2 payment captured without a captured amount is not recorded by the amount asked for', [true, 'paymentpending', [], 'Unpaid'],
+expectSame('a payment captured without a captured amount is not recorded by the amount asked for', [true, 'paymentpending', [], 'Unpaid'],
     [$result['processed'], $result['outcome'], ledger(161), status(161)]);
 apply(161, payment('P161', 'captured', ['readyForFulfillment' => true, 'capturedAmount' => ['value' => '10.00']]));
 apply(161, payment('P161', 'captured', ['readyForFulfillment' => true, 'capturedAmount' => ['value' => 'ten', 'currency' => 'USD']]));
 expectSame('nor one without its captured currency, or whose captured amount is no number; each is logged for an admin', [[], 3],
     [ledger(161), count(logged('callback_captured_amount_unknown'))]);
 
-// Paid while the store was on v1: its capture is recorded under v1's number, and v2 reads the same payment by its own id.
+// Paid before 1.5.0: its capture is recorded under the number of PaymentHood's earlier API, and the merchant API reads the
+// same payment by its own id.
 invoice(171, ['status' => 'Paid']);
 capture(171, '3171');
 setField(171, 'paymenthood_payment_id', '3171');
 setField(171, 'paymenthood_app_id', 'app-live');
 $reportedPaid = count(logged('callback_captured_invoice_already_paid'));
 $result = apply(171, captured('P171'));
-expectSame('a capture version 1 recorded under its number is not recorded again under its v2 id', [true, 'paymentsuccess', [['3171', '10.00', '0.00', '0.00']]],
+expectSame('a capture recorded before 1.5.0 under its number is not recorded again under its id', [true, 'paymentsuccess', [['3171', '10.00', '0.00', '0.00']]],
     [$result['processed'], $result['outcome'], ledger(171)]);
 expectSame('nor reported as a second payment of a paid invoice', $reportedPaid, count(logged('callback_captured_invoice_already_paid')));
 
@@ -334,7 +335,7 @@ echo "-- the invoice's app\n";
 invoice(151);
 setField(151, 'paymenthood_app_id', 'app-live');
 $result = apply(151, captured('P151'), PaymentHoodInvoice::SOURCE_EVENT, 'app-sb');
-expectSame('a v2 payment of another app than the one the invoice was sent to pay in changes nothing of it', [true, [], 'Unpaid', 'app-live'],
+expectSame('a payment of another app than the one the invoice was sent to pay in changes nothing of it', [true, [], 'Unpaid', 'app-live'],
     [$result['processed'], ledger(151), status(151), field(151, 'paymenthood_app_id')]);
 $otherApp = logged('callback_payment_of_another_app');
 expectSame('a capture so left is logged for an admin to settle', true, strpos((string) json_encode(end($otherApp)), 'ATTENTION') !== false);
@@ -545,8 +546,8 @@ expectSame('its notes are kept, the refund below them', [true, true],
 expectSame('a refund made outside WHMCS (in the console) is added: its succeeded refund\'s id, the refunded amount',
     [['P121', '10.00', '0.69', '0.00'], ['R121', '0.00', '0.00', '10.00']], ledger(121));
 expectSame('the payment was read again under the invoice\'s lock, and its refunds read, in its app, with that app\'s key',
-    [['GET', 'https://merchant-api.paymenthood.com/v2/apps/app-live/payments/P121', 'Authorization: Bearer ph_live_K'],
-        ['GET', 'https://merchant-api.paymenthood.com/v2/apps/app-live/payments/P121/refunds', 'Authorization: Bearer ph_live_K']], $calls);
+    [['GET', 'https://merchant-api.paymenthood.com/v1/apps/app-live/payments/P121', 'Authorization: Bearer ph_live_K'],
+        ['GET', 'https://merchant-api.paymenthood.com/v1/apps/app-live/payments/P121/refunds', 'Authorization: Bearer ph_live_K']], $calls);
 
 apply(121, refunded('P121'));
 expectSame('the same event again adds nothing, and writes the refund once', [2, 1],
@@ -613,8 +614,8 @@ $result = apply(124, refunded('P124'));
 expectSame('nor does a refund of an invoice WHMCS recorded no PaymentHood capture of: no refund without its payment',
     [true, 'paymentpending', 'Paid', 'Keep me', 1], [$result['processed'], $result['outcome'], status(124), notes(124), count(ledger(124))]);
 
-// Paid and refunded from WHMCS while the store was on v1: WHMCS booked the refund under the id version 1 answered. An event
-// of the payment after the move lists that refund by its v2 id: it is not booked again.
+// Paid and refunded from WHMCS before 1.5.0: WHMCS booked the refund under the id PaymentHood's earlier API answered. An
+// event of the payment after the move lists that refund by its short id: it is not booked again.
 invoice(191, ['status' => 'Refunded']);
 capture(191, '3191');
 setField(191, 'paymenthood_payment_id', '3191');
@@ -638,7 +639,7 @@ apply(192, refunded('P192'));
 expectSame('one booked before stands for the oldest refund: another refund, made in the console since, is booked',
     [['3192', '10.00', '0.00', '0.00'], ['77', '0.00', '0.00', '4.00'], ['R192B', '0.00', '0.00', '6.00']], ledger(192));
 
-// Refunded whole by version 1 from WHMCS's Refund button, where the admin had typed a part: WHMCS booked that part.
+// Refunded whole by the earlier API from WHMCS's Refund button, where the admin had typed a part: WHMCS booked that part.
 invoice(193, ['status' => 'Refunded']);
 capture(193, '3193');
 Capsule::table('tblaccounts')->insert(['gateway' => 'paymenthood', 'invoiceid' => 193, 'transid' => 'refund_3193', 'amountin' => '0.00',
@@ -668,14 +669,14 @@ expectSame('and one in another currency than the invoice\'s is told too',
         return strpos((string) ($entry['request']['_note'] ?? ''), 'ATTENTION') === 0;
     }))]);
 
-// Paid while the store was on v1, refunded in the console after it moved to v2.
+// Paid before 1.5.0, refunded in the console after the store moved to the merchant API.
 invoice(129, ['status' => 'Paid']);
 capture(129, '3129');
 setField(129, 'paymenthood_payment_id', '3129');
 setField(129, 'paymenthood_app_id', 'app-live');
 $refundsAnswer = ['status' => 200, 'body' => json_encode([refund('R129', 'succeeded')])];
 apply(129, refunded('P129'));
-expectSame('a payment version 1 recorded (its number) is the invoice\'s by its reference: its refund marks it Refunded and is added',
+expectSame('a payment recorded before 1.5.0 (its number) is the invoice\'s by its reference: its refund marks it Refunded and is added',
     ['Refunded', [['3129', '10.00', '0.00', '0.00'], ['R129', '0.00', '0.00', '10.00']], 'P129'],
     [status(129), ledger(129), field(129, 'paymenthood_payment_id')]);
 
@@ -745,7 +746,7 @@ expectSame('a refund\'s id on another invoice, or as money in, is not this invoi
     [true, [['P136', '10.00', '0.00', '0.00'], ['R136', '1.00', '0.00', '0.00'], ['R136', '0.00', '0.00', '10.00']]],
     [$result['processed'], ledger(136)]);
 
-// Two payments of one invoice, each refunded: the first's refund booked under its v2 id, the second's not yet.
+// Two payments of one invoice, each refunded: the first's refund booked under its short id, the second's not yet.
 invoice(137, ['status' => 'Paid', 'total' => '20.00']);
 capture(137, 'P137A');
 capture(137, 'P137B');
@@ -753,7 +754,7 @@ Capsule::table('tblaccounts')->insert(['gateway' => 'paymenthood', 'invoiceid' =
     'fees' => '0.00', 'amountout' => '10.00']);
 $refundsAnswer = ['status' => 200, 'body' => json_encode([refund('06ABRBBBBBBBBB37', 'succeeded', ['referenceId' => 'console-137'])])];
 $result = apply(137, refunded('P137B'));
-expectSame('a row under another payment\'s v2 refund id is that refund\'s booking, never taken for this payment\'s: its refund is booked',
+expectSame('a row under another payment\'s refund id is that refund\'s booking, never taken for this payment\'s: its refund is booked',
     [true, 4, 1], [$result['processed'], count(ledger(137)), count(array_filter(ledger(137), function ($row) {
         return $row[0] === '06ABRBBBBBBBBB37';
     }))]);
@@ -943,7 +944,7 @@ capture(413, '3413', '4.00');
 $legacy = captured('P413', ['amount' => ['value' => '6.00', 'currency' => 'USD'], 'capturedAmount' => ['value' => '6.00', 'currency' => 'USD'],
     'refundedAmount' => ['value' => '6.00', 'currency' => 'USD'], 'readyForFulfillment' => false]);
 $result = apply(413, $legacy);
-expectSame('an unpaid invoice paid in part under version 1 (another amount: not this payment\'s capture) whose payment was refunded in full is not cancelled: nothing booked, its order pending, noted, the admins told',
+expectSame('an unpaid invoice paid in part before 1.5.0 (another amount: not this payment\'s capture) whose payment was refunded in full is not cancelled: nothing booked, its order pending, noted, the admins told',
     [true, 'Unpaid', 'Pending', [['3413', '4.00', '0.00', '0.00']], true, [$lines + 1, $emails + 1]],
     [$result['processed'], status(413), orderStatus(513), ledger(413), strpos(notes(413), 'PaymentHood payment P413, refunded: paid 6.00 USD, refunded 6.00 USD.') !== false,
         array_slice(told(), 0, 2)]);
@@ -1088,7 +1089,8 @@ apply(426, captured('P426', ['refundedAmount' => ['value' => '4.00', 'currency' 
 expectSame('one of several payments of an invoice refunded in full leaves it paid, the refund booked; an invoice 1.5.1 marked Refunded for a refund in part stays so',
     [true, 'Paid', true, 'Refunded'], [$result['processed'], status(425), in_array(['R425', '0.00', '0.00', '40.00'], ledger(425), true), status(426)]);
 
-// Paid 40 through PaymentHood's version 2 and 60 through a payment version 1 recorded under its number: another payment's.
+// Paid 40 through PaymentHood's merchant API and 60 through a payment recorded before 1.5.0 under its number: another
+// payment's.
 invoice(432, ['status' => 'Paid', 'total' => '100.00']);
 capture(432, 'P432', '40.00');
 capture(432, '3432', '60.00');
@@ -1108,7 +1110,7 @@ setField(441, 'paymenthood_payment_id', 'P441');
 $refundsAnswer = ['status' => 200, 'body' => json_encode([refund('R441', 'succeeded', ['amount' => ['value' => '40.00', 'currency' => 'USD'], 'referenceId' => 'console-441'])])];
 apply(441, captured('P441', ['amount' => ['value' => '40.00', 'currency' => 'USD'], 'capturedAmount' => ['value' => '40.00', 'currency' => 'USD'],
     'refundedAmount' => ['value' => '40.00', 'currency' => 'USD'], 'readyForFulfillment' => false]));
-expectSame('a payment refunded in full beside another one version 1 recorded under its number leaves the invoice paid, though it covered the total (overpaid); so does one whose only transaction is a number of another amount',
+expectSame('a payment refunded in full beside another one recorded before 1.5.0 under its number leaves the invoice paid, though it covered the total (overpaid); so does one whose only transaction is a number of another amount',
     ['Paid', 'Paid', 'Paid'], [status(432), status(441), status(439)]);
 
 // The only installment of an unpaid invoice refunded in full; and a payment recorded on an invoice an admin cancelled by hand.
@@ -1151,7 +1153,7 @@ $onRead = null;
 expectSame('an older read of a payment, ready, is applied as the payment is now: refunded in full, nothing is recorded, nothing set up',
     [true, [], 'Cancelled', 'Cancelled'], [$result['processed'], ledger(411), status(411), orderStatus(511)]);
 expectSame('read again by its id, in its app with that app\'s key, once the invoice\'s lock is taken, given 8 seconds',
-    [['GET', 'https://merchant-api.paymenthood.com/v2/apps/app-live/payments/P411', 'Authorization: Bearer ph_live_K'], ['GET paymenthood_invoice_411'], 8],
+    [['GET', 'https://merchant-api.paymenthood.com/v1/apps/app-live/payments/P411', 'Authorization: Bearer ph_live_K'], ['GET paymenthood_invoice_411'], 8],
     [$calls[0] ?? null, $lockAtRead, $timeouts[0] ?? null]);
 
 invoice(412);

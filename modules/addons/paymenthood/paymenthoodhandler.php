@@ -5,7 +5,7 @@ if (!defined("WHMCS")) {
     die("This file cannot be accessed directly");
 }
 
-require_once __DIR__ . '/paymenthoodv2.php';
+require_once __DIR__ . '/paymenthoodmerchantapi.php';
 require_once __DIR__ . '/paymenthoodinvoice.php';
 
 class PaymentHoodAppInactiveException extends \RuntimeException
@@ -43,7 +43,10 @@ class PaymentHoodHandler
     private const APP_INACTIVE_MESSAGE_SETTING = 'AppInactiveMessage';
     private const APP_INACTIVE_AT_SETTING = 'AppInactiveAt';
 
-    /** Why a store connected before 1.5.0 takes no payment: its key is a version 1 token, which PaymentHood no longer takes. */
+    /**
+     * Why a store connected before 1.5.0 takes no payment: its key is a token of PaymentHood's earlier API, which
+     * PaymentHood no longer takes.
+     */
     const CONNECT_AGAIN = 'This WHMCS was connected to PaymentHood by a version of its module before 1.5.0, whose keys PaymentHood no longer takes: connect it again under Addons > PaymentHood Connection.';
 
     /**
@@ -56,12 +59,12 @@ class PaymentHoodHandler
     private const CUSTOMER_PAYMENT_PAGES = ['viewinvoice.php', 'cart.php', 'clientarea.php', 'upgrade.php'];
 
     /**
-     * PaymentHood's addresses, each under the configuration.php constant that replaces it. A test WHMCS defines all
-     * three to use another PaymentHood deployment; a store defines none.
+     * PaymentHood's addresses, each under the configuration.php constant that replaces it: the merchant API, which every
+     * call goes to, and the console, whose pages the admins are sent to. A test WHMCS defines both to use another
+     * PaymentHood deployment; a store defines none.
      */
     private const SERVICE_URLS = [
         'PAYMENTHOOD_API_URL' => 'https://merchant-api.paymenthood.com',
-        'PAYMENTHOOD_CONSOLE_API_URL' => 'https://console-api.paymenthood.com/api',
         'PAYMENTHOOD_CONSOLE_URL' => 'https://console.paymenthood.com',
     ];
 
@@ -105,6 +108,33 @@ class PaymentHoodHandler
         }
 
         return strtoupper(trim($code));
+    }
+
+    /**
+     * The currency the session's customer pays in, whose gateways the checkout lists: a signed-in client's own (an invoice
+     * is in its client's currency), else the currency the visitor chose for the cart, else the store's default. Null where
+     * none can be read: the checkout then lists every gateway, as a list of none would leave the customer no way to pay.
+     */
+    public static function sessionCurrencyCode(): ?string
+    {
+        $session = function (string $name): int {
+            return isset($_SESSION[$name]) && is_numeric($_SESSION[$name]) ? (int) $_SESSION[$name] : 0;
+        };
+
+        try {
+            $clientId = $session('uid');
+            $currencyId = $clientId > 0
+                ? (int) Capsule::table('tblclients')->where('id', $clientId)->value('currency')
+                : $session('currency');
+            $code = $currencyId > 0 ? Capsule::table('tblcurrencies')->where('id', $currencyId)->value('code') : null;
+            if (!is_string($code) || trim($code) === '') {
+                $code = Capsule::table('tblcurrencies')->where('default', 1)->value('code');
+            }
+        } catch (\Throwable $e) {
+            return null;
+        }
+
+        return is_string($code) && preg_match('/\A[A-Za-z]{3}\z/', trim($code)) === 1 ? strtoupper(trim($code)) : null;
     }
 
     /** The customer's details: WHMCS's gateway params where it gave them, else the client's row (the cron has none). */
@@ -256,7 +286,7 @@ class PaymentHoodHandler
         return self::consoleAppUrl($appId, 'gateways');
     }
 
-    /** The console's page of a payment: by its v2 id, or the number v1 gave it. */
+    /** The console's page of a payment: by its id, or the number PaymentHood's earlier API gave it. */
     public static function consolePaymentUrl(string $appId, string $paymentId): string
     {
         return self::consoleAppUrl($appId, 'payments/' . rawurlencode($paymentId));
@@ -302,8 +332,8 @@ class PaymentHoodHandler
      * a token or a secret. Read-only. A project is connected, changed and removed only by the PaymentHood Connection
      * addon's admin page (modules/addons/paymenthoodconnect), never from here.
      *
-     * earlierVersion: the connection was made by a version before 1.5.0, whose keys (version 1 tokens) PaymentHood no
-     * longer takes, so it takes no payment until the store is connected again.
+     * earlierVersion: the connection was made by a version before 1.5.0, whose keys (tokens of PaymentHood's earlier API)
+     * PaymentHood no longer takes, so it takes no payment until the store is connected again.
      *
      * @return array{connected: bool, earlierVersion: bool, projectId: string, projectName: string, liveAppId: string, sandboxAppId: string}
      */
@@ -318,7 +348,7 @@ class PaymentHoodHandler
         return [
             'connected' => $connected,
             'earlierVersion' => $connected
-                && (!PaymentHoodV2::isKey($read('LiveAppToken')) || !PaymentHoodV2::isKey($read('SandboxAppToken'))),
+                && (!PaymentHoodMerchantApi::isKey($read('LiveAppToken')) || !PaymentHoodMerchantApi::isKey($read('SandboxAppToken'))),
             'projectId' => $read('projectId'),
             'projectName' => $read('projectName'),
             'liveAppId' => $read('LiveAppId'),
@@ -408,7 +438,7 @@ class PaymentHoodHandler
         ];
     }
 
-    /** The app's activity as PaymentHood tells it now (GET /v2/apps/{appId}): marked or cleared; the state as it was otherwise. */
+    /** The app's activity as PaymentHood tells it now (GET /v1/apps/{appId}): marked or cleared; the state as it was otherwise. */
     public static function refreshAppInactiveState(): array
     {
         $state = self::getAppInactiveState();
@@ -416,11 +446,11 @@ class PaymentHoodHandler
         $credentials = self::getGatewayCredentials();
         $appId = isset($credentials['appId']) && is_string($credentials['appId']) ? trim($credentials['appId']) : '';
         $key = isset($credentials['token']) && is_string($credentials['token']) ? trim($credentials['token']) : '';
-        if ($appId === '' || !PaymentHoodV2::isKey($key)) {
+        if ($appId === '' || !PaymentHoodMerchantApi::isKey($key)) {
             return $state;
         }
 
-        $reply = PaymentHoodV2::call('GET', $appId, $key, []);
+        $reply = PaymentHoodMerchantApi::call('GET', $appId, $key, []);
         $app = is_array($reply['json']) ? $reply['json'] : [];
         $projectEndTime = isset($app['projectEndTime']) && is_string($app['projectEndTime']) ? trim($app['projectEndTime']) : '';
 
@@ -433,7 +463,7 @@ class PaymentHoodHandler
 
         if ($reply['status'] !== 200 || !isset($app['isActive']) || !is_bool($app['isActive'])) {
             // An inactive app's refusal was marked by the call itself.
-            return PaymentHoodV2::isAppInactive($reply) ? self::getAppInactiveState() : $state;
+            return PaymentHoodMerchantApi::isAppInactive($reply) ? self::getAppInactiveState() : $state;
         }
 
         if ($app['isActive']) {
@@ -441,6 +471,7 @@ class PaymentHoodHandler
         } else {
             self::markAppInactive($appId, 'PaymentHood app is inactive.'
                 . ($projectEndTime !== '' ? ' Project end time: ' . $projectEndTime : ''));
+            self::forgetCheckoutOffers($appId);
         }
 
         return self::getAppInactiveState();
@@ -469,35 +500,6 @@ class PaymentHoodHandler
         }
 
         return $strings;
-    }
-
-    public static function isAppInactiveError($value): bool
-    {
-        $haystacks = [];
-
-        if ($value instanceof \Throwable) {
-            $haystacks[] = $value->getMessage();
-        } elseif (is_string($value)) {
-            $haystacks[] = $value;
-            $decoded = json_decode($value, true);
-            if (is_array($decoded)) {
-                $haystacks = array_merge($haystacks, self::collectNestedStrings($decoded));
-            }
-        } elseif (is_array($value)) {
-            $haystacks = self::collectNestedStrings($value);
-        }
-
-        foreach ($haystacks as $haystack) {
-            if (!is_string($haystack) || $haystack === '') {
-                continue;
-            }
-
-            if (stripos($haystack, self::APP_INACTIVE_EXCEPTION_NAME) !== false || stripos($haystack, 'AppInactiveException') !== false) {
-                return true;
-            }
-        }
-
-        return false;
     }
 
     public static function extractAppInactiveErrorMessage($value): string
@@ -660,8 +662,8 @@ class PaymentHoodHandler
 
     /**
      * A PaymentHood API answer with every credential in it blanked, safe to cut and log: an app's webhook token
-     * (webhookAuthorizationHeaderParameter, or authorizationHeaderParameter of a v2 event subscription), its key
-     * (authorizationCode, apiKey), its webhook signing secret and a connect's code verifier. Pure (no I/O), so it can be
+     * (webhookAuthorizationHeaderParameter, or authorizationHeaderParameter of an event subscription), its key (apiKey),
+     * its webhook signing secret, and a connect's code (authorizationCode) and code verifier. Pure (no I/O), so it can be
      * tested outside WHMCS.
      *
      * Blank first, cut afterwards: a value that is cut in half no longer looks like the field this replaces.
@@ -889,13 +891,18 @@ class PaymentHoodHandler
             return $result;
         }
 
-        // Rounded to cents first: a one-cent difference computed in floats is 0.0100000000000051, not 0.01.
-        if (isset($invoice['balance']) && round(abs($amount - self::toMoney($invoice['balance'])), 2) > 0.01) {
+        // In the currency's decimals, one of its minor units of rounding allowed (a cent, a yen, a fils): rounded first, as
+        // a one-cent difference computed in floats is 0.0100000000000051, not 0.01.
+        $decimals = PaymentHoodCurrency::decimalsOf($paymentCurrency);
+        $differs = function ($other) use ($amount, $decimals): bool {
+            return round(abs($amount - self::toMoney($other)), $decimals) > round(10 ** -$decimals, $decimals);
+        };
+        if (isset($invoice['balance']) && $differs($invoice['balance'])) {
             $result['amountMismatch'] = true;
         }
 
         $captured = $payment['capturedAmount'] ?? null;
-        if ($captured !== null && round(abs($amount - self::toMoney($captured)), 2) > 0.01) {
+        if ($captured !== null && $differs($captured)) {
             $result['capturedMismatch'] = true;
         }
 
@@ -1128,7 +1135,7 @@ class PaymentHoodHandler
             );
 
             if ($shouldRedirect) {
-                return self::startCheckoutV2($params, $invoiceId, $clientId, (string) $appId, (string) $token, $useSandbox);
+                return self::startCheckout($params, $invoiceId, $clientId, (string) $appId, (string) $token, $useSandbox);
             }
 
             // Initial render: show Pay button UI
@@ -1181,10 +1188,11 @@ class PaymentHoodHandler
      * The payment start. PaymentHood takes one payment per invoice: the invoice's open payment is continued with a
      * new checkout session, one that ended is shown as ended, and a payment is made only where there is none.
      */
-    private static function startCheckoutV2(array $params, int $invoiceId, int $clientId, string $appId, string $key, bool $useSandbox): string
+    private static function startCheckout(array $params, int $invoiceId, int $clientId, string $appId, string $key, bool $useSandbox): string
     {
-        // A version 1 token makes no call: the customer is told the payment could not start, and the admins why.
-        if (!PaymentHoodV2::isKey($key)) {
+        // A token of PaymentHood's earlier API makes no call: the customer is told the payment could not start, and the
+        // admins why.
+        if (!PaymentHoodMerchantApi::isKey($key)) {
             throw new \RuntimeException(self::CONNECT_AGAIN);
         }
 
@@ -1198,25 +1206,33 @@ class PaymentHoodHandler
             return ($useSandbox ? self::renderTemplate('sandbox-notice') : '') . self::renderTemplate('invoice-missing-redirect');
         }
 
+        $currency = (string) ($params['currency'] ?? '');
         if (($existing['exists'] ?? false) === true) {
             if (empty($existing['isOpen'])) {
                 return self::renderInvoiceUI((string) $invoiceId, $appId, $key, $useSandbox, $existing);
             }
 
-            return self::isForInvoiceNow($existing, $params)
-                ? self::openCheckoutV2($invoiceId, $appId, $key, (string) $existing['paymentId'], $useSandbox)
-                : self::paymentOutdatedV2($invoiceId, $existing, $params, $useSandbox);
+            if (!self::isForInvoiceNow($existing, $params)) {
+                return self::paymentOutdated($invoiceId, $existing, $params, $useSandbox);
+            }
+
+            return self::notOfferedPage($invoiceId, $appId, $key, $currency, $useSandbox)
+                ?? self::openCheckout($invoiceId, $appId, $key, (string) $existing['paymentId'], $useSandbox);
         }
 
-        $currency = (string) ($params['currency'] ?? '');
-        $request = self::paymentRequestV2($clientId, $invoiceId, $params['amount'] ?? 0, $currency, $params);
+        $notOffered = self::notOfferedPage($invoiceId, $appId, $key, $currency, $useSandbox);
+        if ($notOffered !== null) {
+            return $notOffered;
+        }
+
+        $request = self::paymentRequest($clientId, $invoiceId, $params['amount'] ?? 0, $currency, $params);
         $request['returnUrl'] = rtrim((string) self::getSystemUrl(), '/') . '/modules/gateways/callback/paymenthood.php?invoiceid=' . $invoiceId;
-        $reply = PaymentHoodV2::call('POST', $appId, $key, ['payments'], [], $request);
+        $reply = PaymentHoodMerchantApi::call('POST', $appId, $key, ['payments'], [], $request);
 
         // Only the invoice's own payment, with its id, is opened to the customer.
         if (($reply['status'] === 201 || $reply['status'] === 200) && is_array($reply['json'])
-            && PaymentHoodV2::view($reply['json'])['actionable'] && ($reply['json']['referenceId'] ?? null) === (string) $invoiceId) {
-            $payment = PaymentHoodV2::view($reply['json']);
+            && PaymentHoodMerchantApi::view($reply['json'])['actionable'] && ($reply['json']['referenceId'] ?? null) === (string) $invoiceId) {
+            $payment = PaymentHoodMerchantApi::view($reply['json']);
             self::safeLogModuleCall('handler_payment_created', [
                 'invoiceId' => $invoiceId,
                 'amount' => $request['amount'],
@@ -1233,11 +1249,11 @@ class PaymentHoodHandler
             }
 
             return $payment['isOpen']
-                ? self::openCheckoutV2($invoiceId, $appId, $key, $payment['paymentId'], $useSandbox)
-                : self::renderInvoiceUI((string) $invoiceId, $appId, $key, $useSandbox, self::paymentStatusV2($payment, $invoiceId));
+                ? self::openCheckout($invoiceId, $appId, $key, $payment['paymentId'], $useSandbox)
+                : self::renderInvoiceUI((string) $invoiceId, $appId, $key, $useSandbox, self::paymentStatus($payment, $invoiceId));
         }
 
-        if (PaymentHoodV2::isAppInactive($reply)) {
+        if (PaymentHoodMerchantApi::isAppInactive($reply)) {
             throw new PaymentHoodAppInactiveException($appId);
         }
 
@@ -1245,11 +1261,11 @@ class PaymentHoodHandler
 
         // The invoice has a payment made with other input: shown, and as ended where it is open for another amount than
         // the invoice's now.
-        if ($reply['status'] === 409 && PaymentHoodV2::problem($reply)['code'] === 'referenceConflict') {
+        if ($reply['status'] === 409 && PaymentHoodMerchantApi::problem($reply)['code'] === 'referenceConflict') {
             $existing = self::checkInvoiceStatus((string) $invoiceId, $appId, $key);
             if (($existing['exists'] ?? false) === true) {
                 return !empty($existing['isOpen']) && !self::isForInvoiceNow($existing, $params)
-                    ? self::paymentOutdatedV2($invoiceId, $existing, $params, $useSandbox)
+                    ? self::paymentOutdated($invoiceId, $existing, $params, $useSandbox)
                     : self::renderInvoiceUI((string) $invoiceId, $appId, $key, $useSandbox, $existing);
             }
 
@@ -1258,24 +1274,24 @@ class PaymentHoodHandler
             ]);
         }
 
-        if (PaymentHoodV2::isCurrencyRefusal($reply)) {
+        if (PaymentHoodMerchantApi::isCurrencyRefusal($reply)) {
             $manageUrl = self::consoleGatewaysUrl($appId);
             return $sandboxNotice . self::renderTemplate('error-currency', ['manageUrl' => $manageUrl]);
         }
 
         if ($reply['status'] === 201 || $reply['status'] === 200) {
             throw new \RuntimeException('PaymentHood answered the payment without its id, or with a payment of another reference: '
-                . PaymentHoodV2::describe($reply));
+                . PaymentHoodMerchantApi::describe($reply));
         }
 
-        throw new \RuntimeException('PaymentHood refused the payment: ' . PaymentHoodV2::describe($reply));
+        throw new \RuntimeException('PaymentHood refused the payment: ' . PaymentHoodMerchantApi::describe($reply));
     }
 
     /**
      * Sends the customer to pay the payment: a checkout session's link, made now, as one lasts a day. The invoice is bound
      * to the payment's app first, so the payment's event acts on it whichever mode an earlier try was made in.
      */
-    private static function openCheckoutV2(int $invoiceId, string $appId, string $key, string $paymentId, bool $useSandbox): string
+    private static function openCheckout(int $invoiceId, string $appId, string $key, string $paymentId, bool $useSandbox): string
     {
         if (!PaymentHoodInvoice::bindApp($invoiceId, $appId)) {
             return ($useSandbox ? self::renderTemplate('sandbox-notice') : '') . self::renderTemplate('error-general', [
@@ -1283,7 +1299,7 @@ class PaymentHoodHandler
             ]);
         }
 
-        $reply = PaymentHoodV2::call('POST', $appId, $key, ['payments', $paymentId, 'checkout-sessions'], [], new \stdClass());
+        $reply = PaymentHoodMerchantApi::call('POST', $appId, $key, ['payments', $paymentId, 'checkout-sessions'], [], new \stdClass());
         $session = is_array($reply['json']) ? $reply['json'] : [];
         $url = isset($session['url']) && is_string($session['url']) ? $session['url'] : '';
         if ($reply['status'] === 201 && preg_match('~\Ahttps://~i', $url) === 1) {
@@ -1300,19 +1316,168 @@ class PaymentHoodHandler
             return self::redirectPage($url);
         }
 
-        if (PaymentHoodV2::isAppInactive($reply)) {
+        if (PaymentHoodMerchantApi::isAppInactive($reply)) {
             throw new PaymentHoodAppInactiveException($appId);
         }
 
         // Paid or ended since it was read: shown as it is now.
-        if ($reply['status'] === 409 && PaymentHoodV2::problem($reply)['code'] === 'paymentNotOpen') {
+        if ($reply['status'] === 409 && PaymentHoodMerchantApi::problem($reply)['code'] === 'paymentNotOpen') {
             $existing = self::checkInvoiceStatus((string) $invoiceId, $appId, $key);
             if (($existing['exists'] ?? false) === true && empty($existing['isOpen'])) {
                 return self::renderInvoiceUI((string) $invoiceId, $appId, $key, $useSandbox, $existing);
             }
         }
 
-        throw new \RuntimeException('PaymentHood could not open the checkout: ' . PaymentHoodV2::describe($reply));
+        throw new \RuntimeException('PaymentHood could not open the checkout: ' . PaymentHoodMerchantApi::describe($reply));
+    }
+
+    /**
+     * What PaymentHood's checkout page offers a payer in a currency (checkoutOffer()): a way to pay through a gateway of the
+     * app that takes it; none (or the store holds no key); none as the app takes no payments (its project unpaid or closed);
+     * or not known, as the app's gateways could not be read.
+     */
+    const OFFERED = 'offered';
+    const NOT_OFFERED = 'notOffered';
+    const OFFER_APP_INACTIVE = 'appInactive';
+    const OFFER_UNKNOWN = 'unknown';
+
+    /**
+     * How long an offer is kept for every visitor, in seconds, and one not known; and the gateway setting that keeps them,
+     * by app and currency.
+     */
+    const CHECKOUT_OFFER_SECONDS = 300;
+    const CHECKOUT_OFFER_FAILED_SECONDS = 60;
+    const CHECKOUT_OFFER_SETTING = 'checkoutOffers';
+
+    /**
+     * What PaymentHood's checkout page offers a payer in the currency (any currency where none is named): one of OFFERED,
+     * NOT_OFFERED, OFFER_APP_INACTIVE and OFFER_UNKNOWN, from the app's gateways (PaymentHoodMerchantApi::checkoutWays(),
+     * a read of 5 seconds at most). Kept for every visitor in a gateway setting, by app and currency, for
+     * CHECKOUT_OFFER_SECONDS (one not known for CHECKOUT_OFFER_FAILED_SECONDS), so the cart and the invoices ask PaymentHood
+     * once in a while, not at each view; dropped where a read finds the app taking no payments (forgetCheckoutOffers()),
+     * and at a connect, as the keys it replaces read them.
+     *
+     * @return array{offer: string, reason: string} reason: why an offer is not known, PaymentHood's answer as describe()
+     *     writes it; '' for any other offer.
+     */
+    public static function checkoutOffer(string $appId, string $key, ?string $currency): array
+    {
+        if (trim($appId) === '' || !PaymentHoodMerchantApi::isKey($key)) {
+            return ['offer' => self::NOT_OFFERED, 'reason' => ''];
+        }
+
+        $name = $appId . '|' . ($currency ?? '');
+        $kept = self::keptOffers();
+        if (isset($kept[$name])) {
+            return ['offer' => $kept[$name]['offer'], 'reason' => (string) ($kept[$name]['reason'] ?? '')];
+        }
+
+        $ways = PaymentHoodMerchantApi::checkoutWays($appId, $key, $currency);
+        if ($ways['offered'] !== null) {
+            $found = ['offer' => $ways['offered'] ? self::OFFERED : self::NOT_OFFERED, 'reason' => ''];
+        } elseif (PaymentHoodMerchantApi::isAppInactive($ways['reply'])) {
+            // The refusal marked the app inactive, as a payment start's does (PaymentHoodMerchantApi::call()).
+            $found = ['offer' => self::OFFER_APP_INACTIVE, 'reason' => ''];
+        } else {
+            $found = ['offer' => self::OFFER_UNKNOWN, 'reason' => substr(PaymentHoodMerchantApi::describe($ways['reply']), 0, 500)];
+        }
+
+        // Read again just before it is written, so what another request kept meanwhile stays; what is past its time goes.
+        $kept = self::keptOffers();
+        $kept[$name] = $found + ['at' => time()];
+        self::saveGatewaySetting(self::CHECKOUT_OFFER_SETTING, (string) json_encode($kept, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
+
+        return $found;
+    }
+
+    /**
+     * Drops the offers kept of an app (checkoutOffer()) in every currency: none stands once a read finds the app taking no
+     * payments. A connect drops them all, with the keys it replaces.
+     */
+    public static function forgetCheckoutOffers(string $appId): void
+    {
+        $kept = json_decode((string) self::getGatewaySetting(self::CHECKOUT_OFFER_SETTING), true);
+        if (!is_array($kept) || $kept === []) {
+            return;
+        }
+
+        $prefix = $appId . '|';
+        $left = array_filter($kept, function ($name) use ($prefix): bool {
+            return strncmp((string) $name, $prefix, strlen($prefix)) !== 0;
+        }, ARRAY_FILTER_USE_KEY);
+        if (count($left) !== count($kept)) {
+            self::saveGatewaySetting(self::CHECKOUT_OFFER_SETTING,
+                $left === [] ? '' : (string) json_encode($left, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
+        }
+    }
+
+    /** The offers kept that are still within their time, by app and currency: each {offer, reason, at}. */
+    private static function keptOffers(): array
+    {
+        $kept = json_decode((string) self::getGatewaySetting(self::CHECKOUT_OFFER_SETTING), true);
+        $now = time();
+
+        return array_filter(is_array($kept) ? $kept : [], function ($entry) use ($now): bool {
+            $offer = is_array($entry) ? ($entry['offer'] ?? null) : null;
+            $at = is_array($entry) && is_int($entry['at'] ?? null) ? $entry['at'] : null;
+            return in_array($offer, [self::OFFERED, self::NOT_OFFERED, self::OFFER_APP_INACTIVE, self::OFFER_UNKNOWN], true)
+                && $at !== null && $now - $at >= 0
+                && $now - $at < ($offer === self::OFFER_UNKNOWN ? self::CHECKOUT_OFFER_FAILED_SECONDS : self::CHECKOUT_OFFER_SECONDS);
+        });
+    }
+
+    /**
+     * The page of an invoice PaymentHood's checkout page can't take now (checkoutOffer()), null where it offers a way to
+     * pay: the currency notice, with the app's gateways in the console, where no gateway of the app offers one in its
+     * currency, as a payer sent there would find none; the inactive app's notice, as a payment start shows it; and a short
+     * notice that paying is not available just now where the gateways could not be read. No payment is started, and the
+     * admins hear of an app that takes no payments, and why the gateways could not be read.
+     */
+    private static function notOfferedPage(int $invoiceId, string $appId, string $key, string $currency, bool $useSandbox): ?string
+    {
+        $currency = strtoupper(trim($currency));
+        $found = self::checkoutOffer($appId, $key, $currency !== '' ? $currency : null);
+        if ($found['offer'] === self::OFFERED) {
+            return null;
+        }
+
+        $results = [
+            self::NOT_OFFERED => 'No gateway of the app that takes the currency has a way to pay on PaymentHood\'s checkout page.',
+            self::OFFER_APP_INACTIVE => 'The app takes no payments: its project is unpaid or closed.',
+            self::OFFER_UNKNOWN => 'The app\'s gateways could not be read: whether PaymentHood\'s checkout page offers a way to pay is not known.',
+        ];
+        self::safeLogModuleCall('handler_checkout_not_offered', ['invoiceId' => $invoiceId, 'appId' => $appId, 'currency' => $currency], [
+            'offer' => $found['offer'],
+            'reason' => $found['reason'] !== '' ? $found['reason'] : null,
+            '_result' => $results[$found['offer']] . ' No payment is started.',
+        ]);
+
+        $sandboxNotice = $useSandbox ? self::renderTemplate('sandbox-notice') : '';
+        if ($found['offer'] === self::OFFER_APP_INACTIVE) {
+            self::reportCheckoutFailure($invoiceId, 'PaymentHood app is inactive.');
+            return $sandboxNotice . self::renderAppInactiveError($appId);
+        }
+
+        if ($found['offer'] === self::OFFER_UNKNOWN) {
+            self::reportCheckoutFailure($invoiceId, 'The app\'s payment gateways could not be read, so the customer was told paying is '
+                . 'temporarily unavailable: ' . $found['reason']);
+
+            return $sandboxNotice . self::renderTemplate('error-general', [
+                'errorMessage' => 'This payment method is temporarily unavailable. Please try again in a few minutes.',
+            ]);
+        }
+
+        return $sandboxNotice . self::renderTemplate('error-currency', ['manageUrl' => self::consoleGatewaysUrl($appId)]);
+    }
+
+    /** The invoice's currency code, '' where it can't be read (getInvoiceCurrencyCode() refuses). */
+    private static function invoiceCurrencyOrNone(int $invoiceId): string
+    {
+        try {
+            return (string) self::getInvoiceCurrencyCode($invoiceId);
+        } catch (\Throwable $e) {
+            return '';
+        }
     }
 
     /**
@@ -1323,15 +1488,15 @@ class PaymentHoodHandler
     {
         $currency = strtoupper(trim((string) ($params['currency'] ?? '')));
         return $currency !== '' && strtoupper(trim((string) ($existing['currency'] ?? ''))) === $currency
-            && is_numeric($existing['amount'] ?? null) && is_numeric($params['amount'] ?? null)
-            && round(abs((float) $existing['amount'] - (float) $params['amount']), 2) < 0.01;
+            && is_numeric($params['amount'] ?? null)
+            && PaymentHoodMerchantApi::isSameAmount($params['amount'], $existing['amount'] ?? null, $currency);
     }
 
     /**
      * An open payment of an invoice that changed since it was made: PaymentHood takes one payment per invoice, so the
      * invoice is shown as one that can no longer be paid online, and the shop's admins hear of it.
      */
-    private static function paymentOutdatedV2(int $invoiceId, array $existing, array $params, bool $useSandbox): string
+    private static function paymentOutdated(int $invoiceId, array $existing, array $params, bool $useSandbox): string
     {
         self::reportCheckoutFailure($invoiceId, "This invoice's PaymentHood payment " . $existing['paymentId'] . ' is for '
             . $existing['amount'] . ' ' . $existing['currency'] . ', but the invoice now asks for ' . ($params['amount'] ?? '?') . ' '
@@ -1340,8 +1505,8 @@ class PaymentHoodHandler
         return ($useSandbox ? self::renderTemplate('sandbox-notice') : '') . self::renderTemplate('invoice-payment-ended');
     }
 
-    /** A v2 payment of an invoice, as both the checkout and a renewal send it. */
-    private static function paymentRequestV2(int $clientId, int $invoiceId, $amount, string $currency, array $params): array
+    /** A payment of an invoice, as both the checkout and a renewal send it. */
+    private static function paymentRequest(int $clientId, int $invoiceId, $amount, string $currency, array $params): array
     {
         $client = self::clientDetails($clientId, $params);
         $customer = ['customerId' => (string) $clientId];
@@ -1356,7 +1521,7 @@ class PaymentHoodHandler
             }
         }
 
-        $telephone = PaymentHoodV2::telephone($client);
+        $telephone = PaymentHoodMerchantApi::telephone($client);
         if ($telephone !== null) {
             $customer['telephone'] = $telephone;
         }
@@ -1369,7 +1534,7 @@ class PaymentHoodHandler
 
         return [
             'referenceId' => (string) $invoiceId,
-            'amount' => ['value' => PaymentHoodV2::money($amount, $currency), 'currency' => strtoupper(trim($currency))],
+            'amount' => ['value' => PaymentHoodMerchantApi::money($amount, $currency), 'currency' => strtoupper(trim($currency))],
             'captureMode' => 'automatic',
             'customer' => $customer,
             'order' => $order,
@@ -1381,7 +1546,7 @@ class PaymentHoodHandler
      * id, or in a status this plugin does not know, is not open. standing is PaymentHoodInvoice::standing()'s; isReversed
      * a captured payment whose money went back (refunded in full, a dispute lost).
      */
-    private static function paymentStatusV2(array $payment, int $invoiceId): array
+    private static function paymentStatus(array $payment, int $invoiceId): array
     {
         return [
             'exists' => true,
@@ -1398,7 +1563,7 @@ class PaymentHoodHandler
 
     /**
      * The invoice page's PaymentHood part where no checkout is opened now: the Pay button for an invoice with no payment,
-     * or with one nobody paid yet (pressing it opens a new checkout session of that payment, startCheckoutV2(), and
+     * or with one nobody paid yet (pressing it opens a new checkout session of that payment, startCheckout(), and
      * showing the page makes none); the end of paying online where its payment failed, or its money went back; that the
      * payment is with the shop to check where it is captured, not recorded and held (PaymentHoodInvoice::standing()); and
      * for any other payment (paid, on its way) that it is not paid here again.
@@ -1411,7 +1576,7 @@ class PaymentHoodHandler
 
         // A store not connected, or connected before 1.5.0, takes no payment: no Pay button that could only fail, and the
         // shop's admins hear why.
-        if (!PaymentHoodV2::isKey($key)) {
+        if (!PaymentHoodMerchantApi::isKey($key)) {
             self::reportCheckoutFailure((int) $invoiceId, is_string($key) && trim($key) !== '' ? self::CONNECT_AGAIN
                 : 'This WHMCS is not connected to PaymentHood: connect it under Addons > PaymentHood Connection.');
 
@@ -1451,6 +1616,12 @@ class PaymentHoodHandler
 
         if ($exists && empty($paymentStatus['isOpen'])) {
             return $sandboxNotice . self::renderTemplate('invoice-missing-redirect');
+        }
+
+        $currency = $exists ? (string) ($paymentStatus['currency'] ?? '') : self::invoiceCurrencyOrNone((int) $invoiceId);
+        $notOffered = self::notOfferedPage((int) $invoiceId, (string) $appId, (string) $key, $currency, $useSandbox);
+        if ($notOffered !== null) {
+            return $notOffered;
         }
 
         self::safeLogModuleCall('handler_pay_button_rendered', [
@@ -1594,7 +1765,7 @@ class PaymentHoodHandler
     /** Whether a payment changed within RENEWAL_APPLY_SECONDS, by its updateTime; one that tells none did not. */
     private static function isRecentlyChanged(array $payment): bool
     {
-        $changed = PaymentHoodV2::utcTime($payment['raw']['updateTime'] ?? null);
+        $changed = PaymentHoodMerchantApi::utcTime($payment['raw']['updateTime'] ?? null);
         return $changed !== null && time() - $changed <= self::RENEWAL_APPLY_SECONDS;
     }
 
@@ -1707,9 +1878,9 @@ class PaymentHoodHandler
                 continue;
             }
 
-            $found = PaymentHoodV2::findPayment($appId, PaymentHoodV2::appKey($appId), (string) $invoiceId);
+            $found = PaymentHoodMerchantApi::findPayment($appId, PaymentHoodMerchantApi::appKey($appId), (string) $invoiceId);
             if ($found['payment'] !== null) {
-                $applied = PaymentHoodInvoice::apply($invoiceId, $appId, PaymentHoodV2::view($found['payment']), PaymentHoodInvoice::SOURCE_CRON);
+                $applied = PaymentHoodInvoice::apply($invoiceId, $appId, PaymentHoodMerchantApi::view($found['payment']), PaymentHoodInvoice::SOURCE_CRON);
                 self::rememberRenewal($invoiceId, $appId, !$applied['processed']);
             }
         }
@@ -1745,7 +1916,7 @@ class PaymentHoodHandler
                 return ['status' => 'error', 'rawdata' => "Auto-payment skipped: invoice #{$invoiceId} has nothing left to pay."];
             }
 
-            return self::chargeRenewalV2((string) $credentials['appId'], (string) $credentials['token'], (int) $clientId,
+            return self::chargeRenewal((string) $credentials['appId'], (string) $credentials['token'], (int) $clientId,
                 (int) $invoiceId, $balance, self::getInvoiceCurrencyCode((int) $invoiceId));
         } catch (\Throwable $ex) {
             self::safeLogModuleCall('handler_exception', ['invoiceId' => $invoiceId], ['class' => get_class($ex), 'error' => $ex->getMessage()]);
@@ -1761,23 +1932,23 @@ class PaymentHoodHandler
      * method, which PaymentHood makes within the call. The payment's event records it in WHMCS; a renewal sent again with
      * its reference is answered, never charged twice.
      */
-    private static function chargeRenewalV2(string $appId, string $key, int $clientId, int $invoiceId, $amount, ?string $currency): array
+    private static function chargeRenewal(string $appId, string $key, int $clientId, int $invoiceId, $amount, ?string $currency): array
     {
-        if (!PaymentHoodV2::isKey($key)) {
+        if (!PaymentHoodMerchantApi::isKey($key)) {
             return ['status' => 'error', 'rawdata' => "Auto-payment skipped for invoice #{$invoiceId}: " . self::CONNECT_AGAIN];
         }
 
         // A payment that could not be read is unknown, never none: nothing is charged then.
-        $found = PaymentHoodV2::findPayment($appId, $key, (string) $invoiceId);
+        $found = PaymentHoodMerchantApi::findPayment($appId, $key, (string) $invoiceId);
         if (!$found['known']) {
             return [
                 'status' => 'error',
-                'rawdata' => "Auto-payment skipped: invoice #{$invoiceId}'s payment could not be read: " . PaymentHoodV2::describe($found['reply']),
+                'rawdata' => "Auto-payment skipped: invoice #{$invoiceId}'s payment could not be read: " . PaymentHoodMerchantApi::describe($found['reply']),
             ];
         }
 
         if ($found['payment'] !== null) {
-            return self::renewalOfPaymentV2($appId, $invoiceId, $found['payment']);
+            return self::renewalOfPayment($appId, $invoiceId, $found['payment']);
         }
 
         if ($currency === null || $currency === '') {
@@ -1790,11 +1961,11 @@ class PaymentHoodHandler
             return ['status' => 'error', 'rawdata' => "Auto-payment skipped: invoice #{$invoiceId} could not be bound to its app now."];
         }
 
-        $request = self::paymentRequestV2($clientId, $invoiceId, $amount, $currency, []);
+        $request = self::paymentRequest($clientId, $invoiceId, $amount, $currency, []);
         $request['savedPaymentMethod'] = new \stdClass();
-        $reply = PaymentHoodV2::call('POST', $appId, $key, ['payments'], [], $request, PaymentHoodV2::CHARGE_TIMEOUT);
+        $reply = PaymentHoodMerchantApi::call('POST', $appId, $key, ['payments'], [], $request, PaymentHoodMerchantApi::CHARGE_TIMEOUT);
         if (($reply['status'] === 201 || $reply['status'] === 200) && is_array($reply['json'])) {
-            $payment = PaymentHoodV2::view($reply['json']);
+            $payment = PaymentHoodMerchantApi::view($reply['json']);
             self::safeLogModuleCall('createAutoPayment - charged', ['invoiceId' => $invoiceId], [
                 'httpCode' => $reply['status'],
                 'paymentId' => $payment['paymentId'],
@@ -1814,14 +1985,14 @@ class PaymentHoodHandler
 
         // Another payment took the invoice's reference meanwhile (the customer's checkout): it is read, and taken as the
         // pre-check takes one.
-        if ($reply['status'] === 409 && PaymentHoodV2::problem($reply)['code'] === 'referenceConflict') {
-            $winner = PaymentHoodV2::findPayment($appId, $key, (string) $invoiceId);
+        if ($reply['status'] === 409 && PaymentHoodMerchantApi::problem($reply)['code'] === 'referenceConflict') {
+            $winner = PaymentHoodMerchantApi::findPayment($appId, $key, (string) $invoiceId);
             if ($winner['payment'] !== null) {
-                return self::renewalOfPaymentV2($appId, $invoiceId, $winner['payment']);
+                return self::renewalOfPayment($appId, $invoiceId, $winner['payment']);
             }
         }
 
-        return ['status' => 'error', 'rawdata' => "Auto-payment failed for invoice #{$invoiceId}: " . PaymentHoodV2::describe($reply)];
+        return ['status' => 'error', 'rawdata' => "Auto-payment failed for invoice #{$invoiceId}: " . PaymentHoodMerchantApi::describe($reply)];
     }
 
     /**
@@ -1830,9 +2001,9 @@ class PaymentHoodHandler
      * renewInvoice() applies): one paid is recorded, one failed or whose money went back noted, one held told to the
      * shop's admins, as its events may all have been missed.
      */
-    private static function renewalOfPaymentV2(string $appId, int $invoiceId, array $found): array
+    private static function renewalOfPayment(string $appId, int $invoiceId, array $found): array
     {
-        $payment = PaymentHoodV2::view($found);
+        $payment = PaymentHoodMerchantApi::view($found);
         self::safeLogModuleCall('createAutoPayment - pre-check found existing payment', [
             'invoiceId' => $invoiceId,
             'paymentId' => $payment['paymentId'],
@@ -1869,7 +2040,7 @@ class PaymentHoodHandler
 
     /**
      * The invoice's PaymentHood payment, for its page: null for an invoice that is not unpaid (no payment is made for it),
-     * ['exists' => false] for none, or paymentStatusV2()'s answer. A payment that could not be read (unknown) is shown as
+     * ['exists' => false] for none, or paymentStatus()'s answer. A payment that could not be read (unknown) is shown as
      * none: making one with the same input answers the payment that is there, and one of other input is refused
      * (referenceConflict).
      */
@@ -1886,14 +2057,14 @@ class PaymentHoodHandler
             return null;
         }
 
-        // A version 1 token reads nothing: its Pay button starts no payment either (startCheckoutV2()).
-        if (!PaymentHoodV2::isKey($key)) {
+        // A token of PaymentHood's earlier API reads nothing: its Pay button starts no payment either (startCheckout()).
+        if (!PaymentHoodMerchantApi::isKey($key)) {
             return ['exists' => false];
         }
 
-        $found = PaymentHoodV2::findPayment($appId, $key, $invoiceId);
+        $found = PaymentHoodMerchantApi::findPayment($appId, $key, $invoiceId);
         return $found['payment'] !== null
-            ? self::paymentStatusV2(PaymentHoodV2::view($found['payment']), (int) $invoiceId)
+            ? self::paymentStatus(PaymentHoodMerchantApi::view($found['payment']), (int) $invoiceId)
             : ['exists' => false];
     }
 
@@ -2070,11 +2241,6 @@ class PaymentHoodHandler
         return $notice;
     }
 
-    public static function paymenthood_getPaymentAppBaseUrl(): string
-    {
-        return self::serviceUrl('PAYMENTHOOD_CONSOLE_API_URL');
-    }
-
     public static function paymenthood_getPaymentBaseUrl(): string
     {
         return self::serviceUrl('PAYMENTHOOD_API_URL');
@@ -2093,9 +2259,9 @@ class PaymentHoodHandler
     }
 
     /**
-     * The addresses to call, given the constants configuration.php defines: production's, or all three of another
-     * deployment's. A partial set throws, as it would send one deployment's keys to another; so does a plain-http
-     * address, as the keys travel in a header.
+     * The addresses to call, given the constants configuration.php defines: production's, or both of another deployment's.
+     * A partial set throws, as a connect would trade one deployment's code at another's API; so does a plain-http address,
+     * as the keys travel in a header.
      */
     public static function serviceUrls(array $defined): array
     {
@@ -2106,7 +2272,7 @@ class PaymentHoodHandler
         $missing = array_values(array_diff(array_keys(self::SERVICE_URLS), array_keys($defined)));
         if ($missing !== []) {
             throw new \RuntimeException('PaymentHood: configuration.php defines ' . implode(', ', array_keys($defined))
-                . ' but not ' . implode(', ', $missing) . '. Define all three PaymentHood addresses, or none.');
+                . ' but not ' . implode(', ', $missing) . '. Define both PaymentHood addresses, or none.');
         }
 
         $urls = [];

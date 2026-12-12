@@ -10,7 +10,6 @@
 
 define('WHMCS', true);
 define('PAYMENTHOOD_API_URL', 'https://127.0.0.1:1');
-define('PAYMENTHOOD_CONSOLE_API_URL', 'https://127.0.0.1:1/api');
 define('PAYMENTHOOD_CONSOLE_URL', 'https://127.0.0.1:1');
 
 require __DIR__ . '/support/fake-whmcs.php';
@@ -49,8 +48,8 @@ function status(int $invoiceId): string
     return Capsule::$tables['tblinvoices'][$invoiceId]->status;
 }
 
-/** A v2 payment of an invoice, as v2 answers it. */
-function v2Payment(string $invoiceId, string $status, array $more = []): array
+/** A payment of an invoice, as the merchant API answers it. */
+function paymentOf(string $invoiceId, string $status, array $more = []): array
 {
     return array_merge([
         'paymentId' => 'P' . $invoiceId,
@@ -65,7 +64,7 @@ function v2Payment(string $invoiceId, string $status, array $more = []): array
 
 function captured(string $invoiceId, string $amount = '10.00'): array
 {
-    return v2Payment($invoiceId, 'captured', ['readyForFulfillment' => true, 'capturedAmount' => ['value' => $amount, 'currency' => 'USD']]);
+    return paymentOf($invoiceId, 'captured', ['readyForFulfillment' => true, 'capturedAmount' => ['value' => $amount, 'currency' => 'USD']]);
 }
 
 $webhookToken = str_repeat('7c', 32);
@@ -84,7 +83,7 @@ $GLOBALS['paymenthoodTestLocalApi'] = 'paymenthoodFakeApi';
 $payments = [];
 $down = false;
 $answersLeft = null;
-PaymentHoodV2::$transport = function (string $method, string $url, array $headers, ?string $body, int $timeout) use (&$payments, &$down, &$answersLeft) {
+PaymentHoodMerchantApi::$transport = function (string $method, string $url, array $headers, ?string $body, int $timeout) use (&$payments, &$down, &$answersLeft) {
     if ($down || ($answersLeft !== null && $answersLeft-- <= 0)) {
         return ['status' => 0, 'body' => '', 'error' => 'Connection timed out after 30001 milliseconds'];
     }
@@ -105,7 +104,7 @@ invoice(42);
 $payments['42'] = captured('42');
 $legacy = json_encode(['payment' => ['referenceId' => '42', 'paymentState' => 'Captured']]);
 $answer = PaymentHoodCallback::post($legacy, [], $bearer, time());
-expectSame('a webhook of the merchant API\'s version 1, which is gone, is refused, 400, and changes nothing', [400, 'Unpaid'],
+expectSame('a webhook of PaymentHood\'s earlier API, which is gone, is refused, 400, and changes nothing', [400, 'Unpaid'],
     [$answer['status'], status(42)]);
 expectSame('so is a body that is no JSON', 400, PaymentHoodCallback::post('{"payment":', [], $bearer, time())['status']);
 expectSame('and one whose specversion is no text', 400, PaymentHoodCallback::post('{"specversion":false}', [], $bearer, time())['status']);
@@ -115,7 +114,7 @@ echo "-- an event\n";
 $secret = 'whsec_' . base64_encode(str_repeat("\x11\x22\x33\xfe", 8));
 setting('LiveWebhookSigningSecret', $secret);
 $event = function (string $paymentId) use ($secret, $bearer) {
-    $body = json_encode(['specversion' => '1.0', 'id' => 'e1', 'source' => '/v2/apps/app-live', 'type' => 'payment.updated',
+    $body = json_encode(['specversion' => '1.0', 'id' => 'e1', 'source' => '/apps/app-live', 'type' => 'payment.updated',
         'data' => ['paymentId' => $paymentId]], JSON_UNESCAPED_SLASHES);
     $now = time();
     $headers = ['webhook-id' => 'msg_1', 'webhook-timestamp' => (string) $now, 'webhook-signature' => 'v1,'
@@ -166,7 +165,7 @@ $payments['48'] = captured('48');
 expectSame('one paid in full shows it paid', 'https://shop.example.com/viewinvoice.php?id=48&paymentsuccess=true',
     $location(PaymentHoodCallback::browserReturn('48')));
 invoice(49);
-$payments['49'] = v2Payment('49', 'failed');
+$payments['49'] = paymentOf('49', 'failed');
 expectSame('one that failed shows it failed', 'https://shop.example.com/viewinvoice.php?id=49&paymentfailed=true',
     $location(PaymentHoodCallback::browserReturn('49')));
 invoice(50);

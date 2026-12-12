@@ -2,7 +2,7 @@
   "schema": "1.0",
   "type": "whmcs-gateways",
   "name": "paymenthood",
-  "version": "1.5.5",
+  "version": "1.6.0",
   "license": "proprietary",
   "category": "payments",
   "description": {

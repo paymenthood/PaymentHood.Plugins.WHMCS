@@ -43,14 +43,14 @@ if (!function_exists('paymenthoodInvoicePaymentState')) {
             return 'none';
         }
 
-        // A store not connected, or connected before 1.5.0 (a version 1 token, which PaymentHood no longer takes), has no
-        // payment it could read: nothing then keeps the client from the other ways to pay.
-        if (!$phAppId || !PaymentHoodV2::isKey($phToken)) {
+        // A store not connected, or connected before 1.5.0 (a token PaymentHood no longer takes), has no payment it could
+        // read: nothing then keeps the client from the other ways to pay.
+        if (!$phAppId || !PaymentHoodMerchantApi::isKey($phToken)) {
             return $states[$invoiceId] = 'none';
         }
 
         try {
-            $found = PaymentHoodV2::findPayment((string) $phAppId, (string) $phToken, (string) $invoiceId);
+            $found = PaymentHoodMerchantApi::findPayment((string) $phAppId, (string) $phToken, (string) $invoiceId);
             if (!$found['known']) {
                 return $states[$invoiceId] = 'open';
             }
@@ -60,7 +60,7 @@ if (!function_exists('paymenthoodInvoicePaymentState')) {
 
             // An application that did not go through (an order WHMCS did not accept after the capture was recorded) is the
             // cron's to finish: the page may not be seen again, and the invoice may have left the cron's unpaid scan.
-            $payment = PaymentHoodV2::view($found['payment']);
+            $payment = PaymentHoodMerchantApi::view($found['payment']);
             $standing = PaymentHoodInvoice::standing($invoiceId, $payment);
             if (PaymentHoodInvoice::needsApplying($invoiceId, $payment)
                 && !PaymentHoodInvoice::apply($invoiceId, (string) $phAppId, $payment, PaymentHoodInvoice::SOURCE_CLIENT_AREA)['processed']) {
@@ -269,6 +269,14 @@ add_hook('ClientAreaHeadOutput', 1, function ($vars) {
         $ajaxUrl = $systemUrl . '/modules/gateways/' . rawurlencode($gateway) . '/get-payment-profiles.php';
         $iconProxyBase = $systemUrl . '/modules/gateways/' . rawurlencode($gateway) . '/get-payment-profiles.php?proxy=1&u=';
 
+        // The hosts the icon proxy fetches from: a logo on any other (a white-label checkout's own domain) is loaded by the
+        // payer's browser as it is, never sent to a proxy that refuses it. A partial upload without the guard proxies none.
+        $guardPath = __DIR__ . '/../../modules/gateways/paymenthood/icon-proxy-guard.php';
+        if (is_file($guardPath)) {
+            require_once $guardPath;
+        }
+        $iconProxyHosts = function_exists('paymenthood_iconProxyExactHosts') ? array_values(paymenthood_iconProxyExactHosts()) : [];
+
         // Build URLs for external assets.
         //
         // Each carries ?v=<file mtime>. Without it the browser keeps serving
@@ -296,6 +304,7 @@ add_hook('ClientAreaHeadOutput', 1, function ($vars) {
             'checkoutMessage'          => $checkoutMessage,
             'ajaxUrl'                  => $ajaxUrl,
             'iconProxyBase'            => $iconProxyBase,
+            'iconProxyHosts'           => $iconProxyHosts,
             'templateUrl'              => $templateUrl,
             'blockCreditApplication'   => false,
             'blockCreditMessage'       => '',

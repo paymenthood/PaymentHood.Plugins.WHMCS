@@ -31,9 +31,9 @@ final class PaymentHoodCallback
                 return self::answer(400, (string) json_encode(['error' => 'Invalid JSON: ' . json_last_error_msg()]));
             }
 
-            // PaymentHood sends events alone: a body of another shape (a webhook of the merchant API's version 1, which is
+            // PaymentHood sends events alone: a body of another shape (a webhook of PaymentHood's earlier API, which is
             // gone) can never be taken.
-            if (!PaymentHoodV2::isEvent($json)) {
+            if (!PaymentHoodMerchantApi::isEvent($json)) {
                 PaymentHoodHandler::safeLogModuleCall('callback_webhook_not_an_event', [], [
                     'error' => 'The body is not an event.',
                 ]);
@@ -67,7 +67,7 @@ final class PaymentHoodCallback
         // An invoice is named by its number alone, as the module writes it. Anything else reaches another path of
         // PaymentHood's: the browser return, which nothing authenticates, could name "100/../referenceId:57" and have invoice
         // 57's payment applied to invoice 100 (paid, failed and so cancelled, or refunded).
-        if (!PaymentHoodV2::isInvoiceNumber($invoiceId)) {
+        if (!PaymentHoodMerchantApi::isInvoiceNumber($invoiceId)) {
             return self::answer(400, 'Invalid invoice id');
         }
 
@@ -76,7 +76,7 @@ final class PaymentHoodCallback
         $pending = self::answer(302, '', ['Location: ' . PaymentHoodHandler::getSystemUrl()
             . "viewinvoice.php?id=$invoiceId&" . PaymentHoodInvoice::OUTCOME_PENDING . '=true']);
         $credentials = PaymentHoodHandler::getGatewayCredentials();
-        if (!$credentials['appId'] || !PaymentHoodV2::isKey($credentials['token']) || !$credentials['webhookToken']) {
+        if (!$credentials['appId'] || !PaymentHoodMerchantApi::isKey($credentials['token']) || !$credentials['webhookToken']) {
             return $pending;
         }
 
@@ -118,12 +118,12 @@ final class PaymentHoodCallback
     }
 
     /**
-     * A v2 event: taken (its state applied to its invoice) and answered 2xx only when processed; 4xx for one that can
+     * An event: taken (its state applied to its invoice) and answered 2xx only when processed; 4xx for one that can
      * never be taken, 503 for one that may be later (its invoice's lock, WHMCS's answer).
      */
     private static function event(string $rawBody, array $event, array $headers, string $authorization, int $now): array
     {
-        $taken = PaymentHoodV2::takeEvent($rawBody, $event, $headers, $authorization, $now);
+        $taken = PaymentHoodMerchantApi::takeEvent($rawBody, $event, $headers, $authorization, $now);
 
         $status = $taken['status'];
         if (isset($taken['payment'])) {
@@ -141,8 +141,8 @@ final class PaymentHoodCallback
      */
     private static function readPayment(string $appId, string $key, string $invoiceId): ?array
     {
-        $found = PaymentHoodV2::findPayment($appId, $key, $invoiceId);
-        return $found['payment'] !== null ? PaymentHoodV2::view($found['payment']) : null;
+        $found = PaymentHoodMerchantApi::findPayment($appId, $key, $invoiceId);
+        return $found['payment'] !== null ? PaymentHoodMerchantApi::view($found['payment']) : null;
     }
 
     /** @return array{status: int, body: string, headers: string[]} */

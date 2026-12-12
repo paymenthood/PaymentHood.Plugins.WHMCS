@@ -54,9 +54,9 @@
          loading="eager">
 </template>
 
-<!-- Built-in card icon. Used for the CreditCard row when the API supplies no
-     iconUri, and as the last resort if both the proxy and the icon's own URL
-     fail. Inline SVG so it needs no network request and cannot go missing. -->
+<!-- Built-in card icon. Used for the card row, which has no logo, and as the
+     last resort if both the proxy and the icon's own URL fail. Inline SVG so
+     it needs no network request and cannot go missing. -->
 <template id="ph-tpl-profile-icon-builtin">
     <svg class="paymenthood-builtin-card" viewBox="0 0 60 40" width="60" height="40"
          role="img" aria-label="Credit card" focusable="false">
@@ -65,5 +65,19 @@
         <rect x="8" y="23" width="10" height="6.5" rx="1.5" fill="#e2e8f0" stroke="#94a3b8" stroke-width="0.75"/>
         <rect x="22" y="26" width="14" height="2" rx="1" fill="#cbd5e1"/>
         <rect x="39" y="26" width="8" height="2" rx="1" fill="#cbd5e1"/>
+    </svg>
+</template>
+
+<!-- Built-in bank icon, for the bank account row, which has no logo either. -->
+<template id="ph-tpl-profile-icon-bank">
+    <svg class="paymenthood-builtin-bank" viewBox="0 0 60 40" width="60" height="40"
+         role="img" aria-label="Bank account" focusable="false">
+        <path d="M30 5.5 L50.5 14.5 L9.5 14.5 Z" fill="#475569"/>
+        <rect x="11.5" y="16" width="37" height="2.5" rx="0.75" fill="#94a3b8"/>
+        <rect x="14.5" y="19.5" width="4" height="9.5" fill="#e2e8f0" stroke="#94a3b8" stroke-width="0.75"/>
+        <rect x="23.5" y="19.5" width="4" height="9.5" fill="#e2e8f0" stroke="#94a3b8" stroke-width="0.75"/>
+        <rect x="32.5" y="19.5" width="4" height="9.5" fill="#e2e8f0" stroke="#94a3b8" stroke-width="0.75"/>
+        <rect x="41.5" y="19.5" width="4" height="9.5" fill="#e2e8f0" stroke="#94a3b8" stroke-width="0.75"/>
+        <rect x="9.5" y="30" width="41" height="3.5" rx="1" fill="#475569"/>
     </svg>
 </template>

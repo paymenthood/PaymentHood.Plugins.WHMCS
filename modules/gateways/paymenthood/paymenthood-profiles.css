@@ -67,15 +67,9 @@
     height: 19px;
 }
 
-/* Built-in card icon, shown when no artwork comes back from the API. */
-.paymenthood-profile-icon svg.paymenthood-builtin-card {
-    max-width: 100%;
-    max-height: 100%;
-    display: block;
-}
-
-/* Built-in card icon, shown when no artwork comes back from the API. */
-.paymenthood-profile-icon svg.paymenthood-builtin-card {
+/* Built-in card and bank icons, of the rows that have no provider's logo. */
+.paymenthood-profile-icon svg.paymenthood-builtin-card,
+.paymenthood-profile-icon svg.paymenthood-builtin-bank {
     max-width: 100%;
     max-height: 100%;
     display: block;

@@ -8,15 +8,18 @@ if (!defined("WHMCS")) {
 require_once __DIR__ . '/paymenthoodcurrency.php';
 
 /**
- * PaymentHood's merchant API version 2 (https://www.paymenthood.com/developer/v2/), which a store calls with its shop's
- * key ("ph_live_..." or "ph_sandbox_...").
+ * PaymentHood's merchant API (https://www.paymenthood.com/developer/), which a store calls with its shop's key
+ * ("ph_live_..." or "ph_sandbox_...").
  *
  * Pure where it can be, so the plain-PHP checks in tests/ reach it without WHMCS; every call goes through one transport,
  * which those checks replace.
  */
-final class PaymentHoodV2
+final class PaymentHoodMerchantApi
 {
     const KEY_PREFIX = 'ph_';
+
+    /** Where the merchant API's paths start, on its origin. */
+    const ROOT = '/v1';
 
     /** Seconds to connect, and for a whole call; a renewal's charge waits for its provider within the call. */
     const CONNECT_TIMEOUT = 10;
@@ -39,8 +42,8 @@ final class PaymentHoodV2
     public static $transport = null;
 
     /**
-     * Whether a stored key is one of version 2's. A connect of a version of this module before 1.5.0 stored a version 1
-     * token in its place, which PaymentHood no longer takes: that store is connected again.
+     * Whether a stored key is a shop's key. A connect of a version of this module before 1.5.0 stored a token of
+     * PaymentHood's earlier API in its place, which PaymentHood no longer takes: that store is connected again.
      */
     public static function isKey($token): bool
     {
@@ -61,7 +64,7 @@ final class PaymentHoodV2
     // ── Calls ───────────────────────────────────────────────────────────
 
     /**
-     * A call to /v2/apps/{appId}/..., each path segment encoded. A refusal is logged by its problem (never the key), and
+     * A call to /v1/apps/{appId}/..., each path segment encoded. A refusal is logged by its problem (never the key), and
      * what it says of the app's activity is noted (noteAppActivity()).
      *
      * @param string[] $path The segments after the app's.
@@ -71,10 +74,7 @@ final class PaymentHoodV2
     public static function call(string $method, string $appId, string $key, array $path, array $query = [], $body = null,
         int $timeout = self::TIMEOUT): array
     {
-        $route = '/v2/apps/' . rawurlencode($appId);
-        foreach ($path as $segment) {
-            $route .= '/' . rawurlencode((string) $segment);
-        }
+        $route = self::appRoute($appId, $path);
         if ($query !== []) {
             $route .= '?' . http_build_query($query, '', '&', PHP_QUERY_RFC3986);
         }
@@ -94,14 +94,7 @@ final class PaymentHoodV2
         ];
 
         if ($result['status'] < 200 || $result['status'] >= 300) {
-            $problem = self::problem($result);
-            PaymentHoodHandler::safeLogModuleCall('api_v2_refused', ['method' => $method, 'path' => $route], [
-                'httpCode' => $result['status'],
-                'code' => $problem['code'],
-                'detail' => $problem['detail'],
-                'traceId' => $problem['traceId'],
-                'curlError' => $result['error'] !== '' ? $result['error'] : null,
-            ]);
+            self::logRefusal($method, $route, $result);
         }
 
         self::noteAppActivity($appId, $method, $result);
@@ -109,16 +102,55 @@ final class PaymentHoodV2
     }
 
     /**
+     * A call PaymentHood refused, or did not answer, logged by its problem: its status, code, detail and trace id, never
+     * a key.
+     *
+     * @param array{status: int, json: mixed, error: string} $result
+     */
+    private static function logRefusal(string $method, string $route, array $result): void
+    {
+        $problem = self::problem($result);
+        PaymentHoodHandler::safeLogModuleCall('api_refused', ['method' => $method, 'path' => $route], [
+            'httpCode' => $result['status'],
+            'code' => $problem['code'],
+            'detail' => $problem['detail'],
+            'traceId' => $problem['traceId'],
+            'curlError' => $result['error'] !== '' ? $result['error'] : null,
+        ]);
+    }
+
+    /**
+     * An app's path on the merchant API, /v1/apps/{appId}/..., each segment encoded.
+     *
+     * @param string[] $path The segments after the app's.
+     */
+    public static function appRoute(string $appId, array $path = []): string
+    {
+        $route = self::ROOT . '/apps/' . rawurlencode($appId);
+        foreach ($path as $segment) {
+            $route .= '/' . rawurlencode((string) $segment);
+        }
+
+        return $route;
+    }
+
+    /**
      * What an answer says of the app's activity, for the admin pages: an app refused as inactive (its project unpaid or
      * closed) is marked so, and a change it accepts again clears the mark. A read does not clear it,
      * as PaymentHood answers the reads of an inactive app. Only the app of the mode in use marks or clears it: the other
-     * one's state is not the store's.
+     * one's state is not the store's. Any app refused as inactive has its kept ways to pay dropped
+     * (PaymentHoodHandler::forgetCheckoutOffers()), so the checkout offers it no more.
      *
      * @param array{status: int, json: mixed} $result
      */
     public static function noteAppActivity(string $appId, string $method, array $result): void
     {
         $isInactive = self::isAppInactive($result);
+        if ($isInactive) {
+            // What was kept of the app's ways to pay goes at once, whatever mode it is of: the app takes no payments.
+            PaymentHoodHandler::forgetCheckoutOffers($appId);
+        }
+
         $succeeded = $result['status'] >= 200 && $result['status'] < 300;
         if (!$isInactive && (!$succeeded || $method === 'GET')) {
             return;
@@ -153,7 +185,7 @@ final class PaymentHoodV2
             CURLOPT_CUSTOMREQUEST => $method,
             CURLOPT_HTTPHEADER => $headers,
             CURLOPT_FOLLOWLOCATION => false,
-            CURLOPT_CONNECTTIMEOUT => self::CONNECT_TIMEOUT,
+            CURLOPT_CONNECTTIMEOUT => min(self::CONNECT_TIMEOUT, $timeout),
             CURLOPT_TIMEOUT => $timeout,
         ];
         if ($body !== null) {
@@ -220,34 +252,38 @@ final class PaymentHoodV2
             && ($problem['code'] === 'appInactive' || stripos($problem['detail'], 'App is not active') !== false);
     }
 
-    /** Whether PaymentHood refused a payment because no gateway of the app takes its currency. */
+    /**
+     * Whether PaymentHood refused a payment because no gateway of the app takes its currency: the code invalidGateway, or
+     * invalidPaymentProfile, the name the merchant API's document gives it.
+     */
     public static function isCurrencyRefusal(array $reply): bool
     {
         $problem = self::problem($reply);
         return ($problem['status'] === 400 || $problem['status'] === 409)
-            && ($problem['code'] === 'invalidPaymentProfile'
+            && (in_array($problem['code'], ['invalidGateway', 'invalidPaymentProfile'], true)
                 || stripos($problem['detail'], 'Can not find any profile for the app for specific currency') !== false);
     }
 
     // ── Values ──────────────────────────────────────────────────────────
 
     /**
-     * An amount as v2 takes it: a decimal string in its currency's decimals ("1234" of JPY, "12.50" of USD), as
-     * PaymentHoodCurrency::format() writes it; a fraction the currency can't hold is sent as it is, for PaymentHood to refuse.
+     * An amount as the merchant API takes it: a decimal string in its currency's decimals ("1234" of JPY, "12.50" of USD),
+     * as PaymentHoodCurrency::format() writes it; a fraction the currency can't hold is sent as it is, for PaymentHood to
+     * refuse.
      */
     public static function money($amount, string $currency): string
     {
         return PaymentHoodCurrency::format($amount, $currency);
     }
 
-    /** @param mixed $money A v2 money object; 0 where there is none. */
+    /** @param mixed $money A money object of the merchant API; 0 where there is none. */
     public static function moneyValue($money): float
     {
         return is_array($money) && isset($money['value']) && is_numeric($money['value']) ? (float) $money['value'] : 0.0;
     }
 
     /**
-     * The customer's telephone in E.164, which v2 takes alone; null when WHMCS holds none. WHMCS keeps it as
+     * The customer's telephone in E.164, which the merchant API takes alone; null when WHMCS holds none. WHMCS keeps it as
      * "+1.4155550123" or as typed, so dots, spaces, dashes and brackets are dropped first.
      */
     public static function telephone(array $client): ?string
@@ -290,7 +326,7 @@ final class PaymentHoodV2
 
         $first = $payments[0];
         if (!is_array($first) || ($first['referenceId'] ?? null) !== $invoiceId) {
-            PaymentHoodHandler::safeLogModuleCall('api_v2_unexpected_payment', ['invoiceId' => $invoiceId], [
+            PaymentHoodHandler::safeLogModuleCall('api_unexpected_payment', ['invoiceId' => $invoiceId], [
                 '_result' => 'The lookup by the invoice\'s reference answered no payment of that reference; it is not acted on.',
             ]);
             return ['reply' => $reply, 'known' => false, 'payment' => null];
@@ -305,7 +341,7 @@ final class PaymentHoodV2
         return is_string($value) && preg_match('/\A[1-9][0-9]{0,9}\z/', $value) === 1;
     }
 
-    /** A v2 payment's statuses; a payment in another one (of a later API) is not acted on. */
+    /** A payment's statuses; a payment in another one (of a later API) is not acted on. */
     const STATUSES = ['created', 'pending', 'authorized', 'captured', 'failed', 'canceled', 'expired'];
 
     /**
@@ -317,7 +353,9 @@ final class PaymentHoodV2
      * A payment's first read may show several steps at once, as a store reads it when told it changed, and may never see
      * the state between: isReversed is a captured payment whose money went back (refunded in full, or a dispute lost).
      *
-     * @return array{state: string, stateLabel: string, status: string, actionable: bool, apiVersion: int, isOpen: bool,
+     * Its provider is named by providerName(), which reads PaymentHood's list of providers where its kept copy is old.
+     *
+     * @return array{state: string, stateLabel: string, status: string, actionable: bool, isOpen: bool,
      *     isUnusedExpiry: bool, transactionId: string, paymentId: string, fee: float, provider: string|null, amount: mixed,
      *     currency: mixed, capturedAmount: mixed, capturedCurrency: mixed, refundedAmount: mixed, refundedCurrency: mixed,
      *     isReady: bool, review: string|null, dispute: string|null, isRefundedInFull: bool, isReversed: bool, raw: array}
@@ -348,10 +386,14 @@ final class PaymentHoodV2
             $state = ucfirst($status);
         }
 
+        // The fees' total in their currency's decimals: 52 of JPY, 0.125 of KWD.
         $fees = $payment['fees'] ?? null;
-        $fee = is_array($fees) ? round(self::moneyValue($fees['appFee'] ?? null) + self::moneyValue($fees['providerFee'] ?? null), 2) : 0.0;
+        $feeCurrency = $fees['platformFee']['currency'] ?? $fees['providerFee']['currency'] ?? $payment['capturedAmount']['currency']
+            ?? $payment['amount']['currency'] ?? '';
+        $fee = is_array($fees) ? round(self::moneyValue($fees['platformFee'] ?? null) + self::moneyValue($fees['providerFee'] ?? null),
+            PaymentHoodCurrency::decimalsOf(is_string($feeCurrency) ? $feeCurrency : '')) : 0.0;
         $paymentId = isset($payment['paymentId']) && is_string($payment['paymentId']) ? $payment['paymentId'] : '';
-        $provider = $payment['gateway']['type'] ?? null;
+        $provider = $payment['provider']['type'] ?? null;
 
         if ($state === 'Failed') {
             $stateLabel = ucfirst($status);
@@ -366,9 +408,6 @@ final class PaymentHoodV2
             'stateLabel' => $stateLabel,
             'status' => $status,
             'actionable' => $paymentId !== '' && in_array($status, self::STATUSES, true),
-            // Read by no code of this version: a file of the dual-path 1.5.0 that runs beside this one for the moment of
-            // a deploy or a rollback takes a view without it as a v1 payment's, and skips the checks of a v2 one.
-            'apiVersion' => 2,
             // A payment that takes a new checkout session: one that nobody paid yet.
             'isOpen' => $status === 'created' || $status === 'pending',
             // Nobody paid it in its time: no try of the customer's, so no "payment failed" mail for a renewal.
@@ -376,7 +415,7 @@ final class PaymentHoodV2
             'transactionId' => $paymentId !== '' ? $paymentId : 'N/A',
             'paymentId' => $paymentId,
             'fee' => max(0.0, $fee),
-            'provider' => is_string($provider) && $provider !== '' ? $provider : null,
+            'provider' => self::providerName($provider),
             'amount' => $payment['amount']['value'] ?? null,
             'currency' => $payment['amount']['currency'] ?? null,
             // What was taken, and in what: never the amount asked for in its place (PaymentHoodInvoice::apply()).
@@ -395,10 +434,97 @@ final class PaymentHoodV2
     }
 
     /**
+     * A provider as the invoice's notes, its transaction and the transactions report name it: its name in PaymentHood's
+     * list of providers ("authorizeNet" is Authorize.Net), else its word with a capital ("authorizeNet" AuthorizeNet), as the
+     * invoices paid before name theirs; null for no word.
+     *
+     * @param mixed $type A payment's provider.type.
+     */
+    public static function providerName($type): ?string
+    {
+        $word = self::capitalized($type);
+        return $word === null ? null : (self::providerNames()[trim($type)] ?? $word);
+    }
+
+    /** A provider's word with a capital ("stripe" is Stripe, "payPal" PayPal); null for no word. */
+    public static function capitalized($type): ?string
+    {
+        return is_string($type) && trim($type) !== '' ? ucfirst(trim($type)) : null;
+    }
+
+    /** How long a list of the providers read is kept, and how long after a read that failed it is tried again, in seconds. */
+    const PROVIDERS_SECONDS = 3600;
+    const PROVIDERS_RETRY_SECONDS = 300;
+
+    /**
+     * Seconds the providers' read may take. It is made at the first read of a payment with a provider in a request, before
+     * the payment's invoice is locked, so the lock's other waiters never wait for it.
+     */
+    const PROVIDERS_TIMEOUT = 5;
+
+    /** The gateway setting the providers' names are kept in: {"readAt": time or null, "triedAt": time, "names": {word: name}}. */
+    const PROVIDERS_SETTING = 'providerNames';
+
+    /**
+     * The providers' names by their words, as PaymentHood's list has them (GET /v1/providers, anonymous). A list read is
+     * kept PROVIDERS_SECONDS in the gateway's settings; a read that failed is tried again PROVIDERS_RETRY_SECONDS later, the
+     * last list read named meanwhile (none before the first).
+     *
+     * @return array<string, string>
+     */
+    public static function providerNames(): array
+    {
+        $kept = json_decode((string) PaymentHoodHandler::getGatewaySetting(self::PROVIDERS_SETTING), true);
+        $kept = is_array($kept) ? $kept : [];
+        $names = is_array($kept['names'] ?? null) ? array_filter($kept['names'], 'is_string') : [];
+        $readAt = is_int($kept['readAt'] ?? null) ? $kept['readAt'] : null;
+        $triedAt = is_int($kept['triedAt'] ?? null) ? $kept['triedAt'] : null;
+        $now = time();
+        $isWithin = function (?int $at, int $seconds) use ($now): bool {
+            return $at !== null && $now - $at >= 0 && $now - $at < $seconds;
+        };
+        if ($isWithin($readAt, self::PROVIDERS_SECONDS) || $isWithin($triedAt, self::PROVIDERS_RETRY_SECONDS)) {
+            return $names;
+        }
+
+        $read = self::readProviderNames();
+        PaymentHoodHandler::saveGatewaySetting(self::PROVIDERS_SETTING, (string) json_encode([
+            'readAt' => $read !== null ? $now : $readAt,
+            'triedAt' => $now,
+            'names' => (object) ($read ?? $names),
+        ], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
+
+        return $read ?? $names;
+    }
+
+    /** PaymentHood's providers' names by their words (GET /v1/providers, no key); null where no list was read. */
+    private static function readProviderNames(): ?array
+    {
+        $route = self::ROOT . '/providers';
+        $reply = self::send('GET', self::baseUrl() . $route, ['Accept: application/json'], null, self::PROVIDERS_TIMEOUT);
+        $list = $reply['body'] !== '' ? json_decode($reply['body'], true) : null;
+        if ($reply['status'] !== 200 || !is_array($list) || array_values($list) !== $list) {
+            self::logRefusal('GET', $route, ['status' => $reply['status'], 'json' => $list, 'error' => $reply['error']]);
+            return null;
+        }
+
+        $names = [];
+        foreach ($list as $provider) {
+            $type = is_array($provider) && is_string($provider['type'] ?? null) ? trim($provider['type']) : '';
+            $name = is_array($provider) && is_string($provider['name'] ?? null) ? trim($provider['name']) : '';
+            if ($type !== '' && $name !== '') {
+                $names[$type] = $name;
+            }
+        }
+
+        return $names;
+    }
+
+    /**
      * Whether a payment's money went back whole: refunded at least what was captured, in the same currency, compared to
-     * the last decimal v2 gives (a currency of three decimals among them), with no refund on its way and no operation of
-     * an outcome unknown. A refund in part, one still moving, or one of a capture that tells no amount (never taken as the
-     * amount asked for) or of nothing captured, is not.
+     * the last decimal the merchant API gives (a currency of three decimals among them), with no refund on its way and no
+     * operation of an outcome unknown. A refund in part, one still moving, or one of a capture that tells no amount (never
+     * taken as the amount asked for) or of nothing captured, is not.
      */
     public static function isRefundedInFull(array $payment): bool
     {
@@ -409,7 +535,8 @@ final class PaymentHoodV2
 
     /**
      * A refund that is not in full, named by its amounts: in part where less than the capture went back; otherwise its
-     * outcome unknown or on its way, as v2 says; or to check, where the capture tells no amount, or another currency.
+     * outcome unknown or on its way, as the payment says; or to check, where the capture tells no amount, or another
+     * currency.
      */
     private static function refundLabel(array $payment): string
     {
@@ -445,8 +572,8 @@ final class PaymentHoodV2
     }
 
     /**
-     * Two amounts as v2 gives them (decimal strings: "12.50", "10.005"), compared to their last decimal, never through a
-     * float: -1, 0 or 1; null where either is no such amount.
+     * Two amounts as the merchant API gives them (decimal strings: "12.50", "10.005"), compared to their last decimal,
+     * never through a float: -1, 0 or 1; null where either is no such amount.
      */
     public static function compareMoney($a, $b): ?int
     {
@@ -465,8 +592,19 @@ final class PaymentHoodV2
     }
 
     /**
-     * An amount as v2 gives it, written one way: no leading zero, two decimals at least and no trailing zero past them, so
-     * "8.0", "8.00" and "8.000" are all "8.00", and "10.005" stays as it is; null where it is no such amount.
+     * Whether an amount of WHMCS's (a float, or decimal text) is one the merchant API gave, to its currency's last decimal:
+     * WHMCS's is written in the currency's decimals first (money(), its float noise read away), and the two are compared
+     * as decimals, never through a float, so 10.000 KWD is not 10.004, and WHMCS's 1234.00 is 1234 JPY. False where either
+     * is no amount.
+     */
+    public static function isSameAmount($amount, $value, string $currency): bool
+    {
+        return self::compareMoney(self::money($amount, $currency), $value) === 0;
+    }
+
+    /**
+     * An amount as the merchant API gives it, written one way: no leading zero, two decimals at least and no trailing zero
+     * past them, so "8.0", "8.00" and "8.000" are all "8.00", and "10.005" stays as it is; null where it is no such amount.
      */
     public static function normalizeMoney($value): ?string
     {
@@ -485,10 +623,132 @@ final class PaymentHoodV2
         return [$whole !== '' ? $whole : '0', rtrim($match[2] ?? '', '0')];
     }
 
+    // ── The checkout's ways to pay ──────────────────────────────────────
+
+    /** Seconds a read of the app's gateways may take: a page waits for it, the cart's and the payer's browser's. */
+    const GATEWAYS_TIMEOUT = 5;
+
+    /**
+     * The ways to pay the checkout page lists: the app's gateways that take the customer's currency (every gateway where
+     * it is not known), GET .../gateways?currency= within GATEWAYS_TIMEOUT, as checkoutRows() draws them, and whether
+     * PaymentHood's checkout page offers a way to pay through them (offersAWayToPay()).
+     *
+     * @return array{reply: array, rows: array[]|null, offered: bool|null} rows and offered null where PaymentHood did not
+     *     answer with the list.
+     */
+    public static function checkoutWays(string $appId, string $key, ?string $currency): array
+    {
+        $reply = self::call('GET', $appId, $key, ['gateways'], $currency !== null ? ['currency' => $currency] : [], null,
+            self::GATEWAYS_TIMEOUT);
+        $gateways = $reply['status'] === 200 && is_array($reply['json']) && array_values($reply['json']) === $reply['json']
+            ? $reply['json'] : null;
+
+        return [
+            'reply' => $reply,
+            'rows' => $gateways !== null ? self::checkoutRows($gateways) : null,
+            'offered' => $gateways !== null ? self::offersAWayToPay($gateways, $currency) : null,
+        ];
+    }
+
+    /**
+     * Whether PaymentHood's checkout page offers a way to pay through a gateway of the list that takes the currency (of any
+     * currency where none is named): one whose waysToPay names one. A gateway with none is one the app's checkout methods
+     * leave out, and with only such gateways a payer sent to the page would find no way to pay.
+     *
+     * @param array $gateways The answer of GET .../gateways.
+     */
+    public static function offersAWayToPay(array $gateways, ?string $currency): bool
+    {
+        foreach ($gateways as $gateway) {
+            $gateway = is_array($gateway) ? $gateway : [];
+            $takes = $currency === null
+                || (is_string($gateway['currency'] ?? null) && strcasecmp(trim($gateway['currency']), $currency) === 0);
+            $ways = is_array($gateway['waysToPay'] ?? null) ? $gateway['waysToPay'] : [];
+            if ($takes && array_filter($ways, function ($way) { return is_string($way) && $way !== ''; }) !== []) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * The checkout's rows of the app's gateways, as paymenthood-profiles.js draws them: a card row where any gateway takes
+     * a card on PaymentHood's card form, a bank account row where any takes a bank account typed on it, then a row per
+     * provider whose gateway sends the payer to the provider's own page, named as the provider (a payer never sees a
+     * gateway's name, the merchant's own label in the console), with its logos. canSaveMethods: a gateway of the row keeps
+     * the payer's method for renewals. Null for no list of gateways.
+     *
+     * @param mixed $gateways The answer of GET .../gateways.
+     * @return array[]|null Each {id, wayToPay ('card', 'bankAccount' or 'providerPage'), name, provider (null on the card
+     *     and bank account rows, else its type, name, logo and darkLogo), canSaveMethods}.
+     */
+    public static function checkoutRows($gateways): ?array
+    {
+        if (!is_array($gateways) || array_values($gateways) !== $gateways) {
+            return null;
+        }
+
+        $typed = ['card' => 'Card', 'bankAccount' => 'Bank account'];
+        $rows = ['card' => null, 'bankAccount' => null];
+        $providers = [];
+        foreach ($gateways as $gateway) {
+            $gateway = is_array($gateway) ? $gateway : [];
+            $ways = is_array($gateway['waysToPay'] ?? null) ? $gateway['waysToPay'] : [];
+            $canSave = ($gateway['canSaveMethods'] ?? false) === true;
+            foreach ($typed as $way => $name) {
+                if (in_array($way, $ways, true)) {
+                    $rows[$way] = ['id' => $way, 'wayToPay' => $way, 'name' => $name, 'provider' => null,
+                        'canSaveMethods' => $canSave || !empty($rows[$way]['canSaveMethods'])];
+                }
+            }
+
+            $provider = is_array($gateway['provider'] ?? null) ? $gateway['provider'] : [];
+            $type = is_string($provider['type'] ?? null) ? trim($provider['type']) : '';
+            if ($type === '' || !in_array('providerPage', $ways, true)) {
+                continue;
+            }
+
+            if (isset($providers[$type])) {
+                $providers[$type]['canSaveMethods'] = $providers[$type]['canSaveMethods'] || $canSave;
+                continue;
+            }
+
+            $providerName = self::text($provider['name'] ?? null) ?? self::capitalized($type);
+            $providers[$type] = [
+                'id' => self::text($gateway['gatewayId'] ?? null) ?? $type,
+                'wayToPay' => 'providerPage',
+                'name' => $providerName,
+                'provider' => [
+                    'type' => $type,
+                    'name' => $providerName,
+                    'logo' => self::logoAddress($provider['logo'] ?? null),
+                    'darkLogo' => self::logoAddress($provider['darkLogo'] ?? null),
+                ],
+                'canSaveMethods' => $canSave,
+            ];
+        }
+
+        // The card row first, then the bank account row, whatever order the gateways came in.
+        return array_merge(array_values(array_filter($rows)), array_values($providers));
+    }
+
+    /** A value that is a text saying something, trimmed; null for anything else. */
+    private static function text($value): ?string
+    {
+        return is_string($value) && trim($value) !== '' ? trim($value) : null;
+    }
+
+    /** A logo's address, an https one alone, as the checkout page is https and the icon proxy fetches no other; null for none. */
+    private static function logoAddress($logo): ?string
+    {
+        return is_string($logo) && preg_match('~\Ahttps://[^\s"<>]+\z~i', $logo) === 1 ? $logo : null;
+    }
+
     // ── Refunds ─────────────────────────────────────────────────────────
 
     /**
-     * A v2 refund's statuses: pending (its provider has not settled it), awaitingApproval (a person approves or rejects it
+     * A refund's statuses: pending (its provider has not settled it), awaitingApproval (a person approves or rejects it
      * in the console), succeeded, failed (refused, or rolled back by its provider), rejected (by a person), unknown (its
      * provider's answer was lost). A refund in another one (of a later API) is read back before it is acted on.
      */
@@ -534,15 +794,15 @@ final class PaymentHoodV2
     }
 
     /**
-     * Whether a value is one of v2's short ids, as a payment's and a refund's are: 16 characters of Crockford's base32, in
-     * upper case. Version 1's numbers and a transaction typed by hand are not.
+     * Whether a value is one of the merchant API's short ids, as a payment's and a refund's are: 16 characters of
+     * Crockford's base32, in upper case. The numbers of PaymentHood's earlier API and a transaction typed by hand are not.
      */
     public static function isShortId($value): bool
     {
         return is_string($value) && preg_match('/\A[0-9A-HJKMNP-TV-Z]{16}\z/', $value) === 1;
     }
 
-    /** A v2 time (ISO 8601) as a Unix time; one that names no offset is UTC, as v2's times are. Null where it is none. */
+    /** A time of the merchant API (ISO 8601) as a Unix time; one that names no offset is UTC, as its times are. Null for none. */
     public static function utcTime($text): ?int
     {
         if (!is_string($text) || preg_match('/\A\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d)?/', $text) !== 1) {
@@ -597,10 +857,10 @@ final class PaymentHoodV2
                 $signature === 'outside_window' ? ['clockSkewSeconds' => abs((int) $age)] : []);
         }
 
-        // An app the store holds no version 2 key of (a connection made before 1.5.0) can't read the payment: the store is
+        // An app the store holds no shop's key of (a connection made before 1.5.0) can't read the payment: the store is
         // connected again.
         if (!self::isKey($app['key'])) {
-            return self::refuse(409, 'app_not_v2', $eventId, $app['appId']);
+            return self::refuse(409, 'outdated_key', $eventId, $app['appId']);
         }
 
         $type = isset($event['type']) && is_string($event['type']) ? $event['type'] : '';
@@ -658,14 +918,16 @@ final class PaymentHoodV2
     }
 
     /**
-     * The app an event's source names ("/v2/apps/{appId}"), among the store's two; null for none of them.
+     * The app an event's source names, among the store's two; null for none of them. The source is "/apps/{appId}", or
+     * "/v2/apps/{appId}" in an event made before PaymentHood's paths moved to /v1: a person may send a kept event again
+     * for 90 days, so the old form is taken for good.
      *
      * @param mixed $source
      * @param array[] $apps
      */
     public static function appOfSource($source, array $apps): ?array
     {
-        if (!is_string($source) || preg_match('~\A/v2/apps/([^/?#]+)\z~', $source, $match) !== 1) {
+        if (!is_string($source) || preg_match('~\A(?:/v2)?/apps/([^/?#]+)\z~', $source, $match) !== 1) {
             return null;
         }
 
@@ -700,7 +962,7 @@ final class PaymentHoodV2
             return 'missing';
         }
 
-        // A v2 connect always stores its shop's secret: an event is never taken unsigned.
+        // A connect always stores its shop's secret: an event is never taken unsigned.
         if ($secret === '') {
             return 'unverifiable';
         }
@@ -816,7 +1078,7 @@ final class PaymentHoodV2
     /** An event that is not taken, logged by its reason: never a secret, a header or the body. */
     private static function refuse(int $status, string $reason, string $eventId, string $appId = '', array $details = []): array
     {
-        PaymentHoodHandler::safeLogModuleCall('callback_event_v2_refused', [
+        PaymentHoodHandler::safeLogModuleCall('callback_event_refused', [
             'eventId' => $eventId,
             'appId' => $appId !== '' ? $appId : null,
             'remoteAddr' => $_SERVER['REMOTE_ADDR'] ?? 'unknown',
@@ -828,7 +1090,7 @@ final class PaymentHoodV2
     /** An event taken with nothing to do (answered 200, so it is not sent again), logged by why. */
     private static function skip(string $reason, string $eventId, string $appId, array $details = []): array
     {
-        PaymentHoodHandler::safeLogModuleCall('callback_event_v2_skipped', ['eventId' => $eventId, 'appId' => $appId],
+        PaymentHoodHandler::safeLogModuleCall('callback_event_skipped', ['eventId' => $eventId, 'appId' => $appId],
             array_merge(['reason' => $reason], $details));
 
         return ['status' => 200, 'reason' => $reason];

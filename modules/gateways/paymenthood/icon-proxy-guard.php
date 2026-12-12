@@ -20,37 +20,23 @@ if (!function_exists('paymenthood_iconProxyHostAllowed')) {
     define('PAYMENTHOOD_ICON_PROXY_MAX_BYTES', 2097152); // 2 MiB
 
     /**
-     * Hosts allowed only as an exact match.
+     * The hosts the proxy fetches icons from, each matched exactly:
+     * PaymentHood's checkout, where the merchant API's logo addresses point.
      *
-     * *.blob.core.windows.net and *.azureedge.net are deliberately NOT
-     * wildcarded. Both are shared, multi-tenant namespaces — anyone can
-     * register an account in them — so a suffix match there is not an
-     * ownership boundary, it is an open proxy. Pin the specific account.
+     * No suffix is matched. The proxy re-serves what it fetches from the
+     * store's own origin, and a name in a shared namespace (a cloud's storage
+     * accounts), or one whose account was deleted, is anyone's to register.
+     * A logo on another host, a white-label checkout's own domain, is not
+     * proxied: the payer's browser loads it as it is.
      */
     function paymenthood_iconProxyExactHosts()
     {
         return array(
-            'phpaymentstorageaccount.blob.core.windows.net',
+            'checkout.paymenthood.com',
         );
     }
 
-    /**
-     * Domains PaymentHood controls. Matched exactly and on any subdomain.
-     */
-    function paymenthood_iconProxySuffixDomains()
-    {
-        return array(
-            'paymenthood.com',
-        );
-    }
-
-    /**
-     * Is this hostname on the allowlist?
-     *
-     * Suffix lengths are derived from the domain strings themselves. Nothing
-     * here is hand-counted, so the check cannot silently stop matching (or
-     * start over-matching) if a domain is edited.
-     */
+    /** Is this hostname on the allowlist? */
     function paymenthood_iconProxyHostAllowed($host)
     {
         $host = rtrim(strtolower((string) $host), '.');
@@ -59,23 +45,7 @@ if (!function_exists('paymenthood_iconProxyHostAllowed')) {
             return false;
         }
 
-        if (in_array($host, paymenthood_iconProxyExactHosts(), true)) {
-            return true;
-        }
-
-        foreach (paymenthood_iconProxySuffixDomains() as $domain) {
-            if ($host === $domain) {
-                return true;
-            }
-
-            $suffix = '.' . $domain;
-            if (strlen($host) > strlen($suffix)
-                && substr($host, -strlen($suffix)) === $suffix) {
-                return true;
-            }
-        }
-
-        return false;
+        return in_array($host, paymenthood_iconProxyExactHosts(), true);
     }
 
     /**
@@ -166,7 +136,7 @@ if (!function_exists('paymenthood_iconProxyHostAllowed')) {
             return $type;
         }
 
-        // Azure blob containers frequently label SVGs with a non-image type
+        // Storage servers frequently label SVGs with a non-image type
         // (application/svg+xml, text/xml, image/svg). Canonicalise anything
         // that mentions SVG rather than dropping a real icon — the response is
         // still emitted as image/svg+xml under nosniff and the sandbox CSP.

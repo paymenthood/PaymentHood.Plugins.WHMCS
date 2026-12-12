@@ -14,8 +14,8 @@ if (!defined("WHMCS")) {
  * The code is traded for a key of each of the project's two apps in a server-to-server call that also shows the
  * verifier, so a code that was not made for this shop's own connect gets nothing.
  *
- * A connect asks for keys of the merchant API v2 ("ph_..."), each of a shop of its app, and subscribes each shop to its
- * payment events.
+ * A connect asks for keys of PaymentHood's merchant API ("ph_..."), each of a shop of its app, and subscribes each shop to
+ * its payment events. Every call goes to the merchant API: the code's exchange, the subscriptions and a key's retirement.
  *
  * Only the admin addon module (paymenthoodconnect.php, beside this file) loads this class. The gateway module, the
  * gateway callback, get-payment-profiles.php and the hooks never do, so no page a visitor can open is able to start a
@@ -26,7 +26,10 @@ class PaymentHoodConnection
     /** Session key of the pending connect. */
     const PENDING_SESSION_KEY = 'paymenthood_pending_connect';
 
-    /** Session key of the warnings kept for the admin: keys and shops' events a connect or a disconnect could not confirm retired or stopped. */
+    /**
+     * Session key of the warnings kept for the admin: keys and shops' events a connect or a disconnect could not confirm
+     * retired or stopped, or left as they were.
+     */
     const WARNINGS_SESSION_KEY = 'paymenthood_retirement_warnings';
 
     /**
@@ -36,8 +39,12 @@ class PaymentHoodConnection
      */
     const WARNINGS_TTL_SECONDS = 3600;
 
-    /** Seconds each call that ends a shop's events or retires a key may take: four in a row stay within a host's limits. */
+    /**
+     * Seconds each call that ends a shop's events or retires a key may take, and each read of a subscription before its
+     * end: the six of a disconnect stay within a host's limits.
+     */
     const RETIRE_TIMEOUT = 10;
+    const SUBSCRIPTION_READ_TIMEOUT = 5;
 
     /** How long a started connect may take, in seconds. */
     const PENDING_TTL_SECONDS = 900;
@@ -60,8 +67,8 @@ class PaymentHoodConnection
         'webhookToken',
     ];
 
-    /** The merchant API version a connect asks keys for. */
-    const API_VERSION = 2;
+    /** The connect's protocol (apiVersion), which the console's connect page and the code's exchange both check. */
+    const API_VERSION = 3;
 
     // ── The values of a connect (pure, no I/O) ──────────────────────────
 
@@ -128,8 +135,9 @@ class PaymentHoodConnection
     }
 
     /**
-     * Whether a value can be sent as a bearer token: printable ASCII with no space in it. The console's code and an
-     * app's key both travel in an Authorization header, where a line break would add a header of the sender's choice.
+     * Whether a value can be sent as a bearer token: printable ASCII with no space in it. An app's key travels in an
+     * Authorization header, where a line break would add a header of the sender's choice; the console's code is taken in
+     * the same form.
      *
      * @param mixed $value
      */
@@ -191,9 +199,9 @@ class PaymentHoodConnection
     }
 
     /**
-     * The address on PaymentHood's console where the admin chooses the project, and the shop, for keys of API v2; with the
-     * store's currency, in which the connect adds the Test provider to the sandbox app where no gateway takes it, so a test
-     * order works at once in any currency. A code that is no three letters is not sent.
+     * The address on PaymentHood's console where the admin chooses the project, and the shop, for keys of the merchant API;
+     * with the store's currency, in which the connect adds the Test provider to the sandbox app where no gateway takes it, so
+     * a test order works at once in any currency. A code that is no three letters is not sent.
      */
     public static function buildConsoleConnectUrl(string $returnUrl, string $codeChallenge, string $currency = ''): string
     {
@@ -223,13 +231,13 @@ class PaymentHoodConnection
     }
 
     /**
-     * The connection in a 200 answer of POST /api/projects/{projectId}/connections, or null when the answer is not
+     * The connection in a 200 answer of POST /v1/projects/{projectId}/connections, or null when the answer is not
      * complete. A complete answer names the project that was asked for and holds exactly one live and one sandbox app,
      * each with an app id and a key. Nothing is taken from an answer that is not complete, so the apps of two projects
      * can never end up stored side by side.
      *
-     * Each key is a merchant API version 2 key ("ph_..."), with the shop it is of, whose events it subscribes, and the
-     * secret that shop signs them with.
+     * Each key (apiKey) is a shop's key of the merchant API ("ph_..."), with the shop it is of, whose events it subscribes,
+     * and the secret that shop signs them with.
      *
      * @param mixed $answer The decoded JSON of the answer.
      * @return array{projectId: string, projectName: string, live: array{appId: string, token: string, shopId: string, signingSecret: string}, sandbox: array{appId: string, token: string, shopId: string, signingSecret: string}}|null
@@ -258,7 +266,7 @@ class PaymentHoodConnection
 
             $isSandbox = self::readField($app, 'isSandbox');
             $appId = self::readField($app, 'appId');
-            $token = self::readField($app, 'authorizationCode');
+            $token = self::readField($app, 'apiKey');
             if (!is_bool($isSandbox) || !self::isAppId($appId) || !self::isBearerToken($token)) {
                 return null;
             }
@@ -305,8 +313,9 @@ class PaymentHoodConnection
     }
 
     /**
-     * Why a connect was refused, as the notice to show: the code ran out (401), was not made for this connect or is of
-     * another project (403), the project is closed (400 with a ProjectClosedException), or anything else.
+     * Why a connect was refused, as the notice to show: the code ran out or is no PaymentHood's (401), was not made for
+     * this connect or is of another project (403), the project is closed (400, the problem's code projectClosed), or
+     * anything else.
      */
     public static function failureNotice(int $httpCode, string $body): string
     {
@@ -316,7 +325,9 @@ class PaymentHoodConnection
         if ($httpCode === 403) {
             return 'code_refused';
         }
-        if ($httpCode === 400 && stripos($body, 'ProjectClosedException') !== false) {
+
+        $problem = PaymentHoodMerchantApi::problem(['status' => $httpCode, 'json' => json_decode($body, true)]);
+        if ($httpCode === 400 && $problem['code'] === 'projectClosed') {
             return 'project_closed';
         }
 
@@ -455,7 +466,8 @@ class PaymentHoodConnection
         $kept = [];
         foreach (array_merge(self::waitingWarnings($now), $found) as $warning) {
             $entry = ['warning' => $warning['warning'], 'app' => $warning['app'], 'appId' => $warning['appId'],
-                'shopId' => $warning['shopId']];
+                'shopId' => $warning['shopId'], 'reason' => (string) ($warning['reason'] ?? ''),
+                'address' => (string) ($warning['address'] ?? ''), 'during' => (string) ($warning['during'] ?? '')];
             // The same warning found again is kept once, at the time it was last found.
             $kept[implode('|', $entry)] = $entry + ['at' => $warning['at'] ?? $now];
         }
@@ -471,19 +483,22 @@ class PaymentHoodConnection
     /**
      * The warnings kept for the admin and not past their time; none for anything else the session holds.
      *
-     * @return array<int, array{warning: string, app: string, appId: string, shopId: string, at: int}>
+     * @return array<int, array{warning: string, app: string, appId: string, shopId: string, reason: string, address: string,
+     *     during: string, at: int}> reason, address and during: of a key and events left ('left'), '' for the others.
      */
     public static function waitingWarnings(int $now): array
     {
         $stored = $_SESSION[self::WARNINGS_SESSION_KEY] ?? null;
         $waiting = [];
         foreach (is_array($stored) ? $stored : [] as $warning) {
-            if (is_array($warning) && in_array($warning['warning'] ?? null, ['key', 'events'], true)
+            if (is_array($warning) && in_array($warning['warning'] ?? null, ['key', 'events', 'left'], true)
                 && in_array($warning['app'] ?? null, ['live', 'sandbox'], true)
                 && is_string($warning['appId'] ?? null) && is_string($warning['shopId'] ?? null) && is_int($warning['at'] ?? null)
+                && is_string($warning['reason'] ?? '') && is_string($warning['address'] ?? '') && is_string($warning['during'] ?? '')
                 && $now - $warning['at'] >= 0 && $now - $warning['at'] <= self::WARNINGS_TTL_SECONDS) {
                 $waiting[] = ['warning' => $warning['warning'], 'app' => $warning['app'], 'appId' => $warning['appId'],
-                    'shopId' => $warning['shopId'], 'at' => $warning['at']];
+                    'shopId' => $warning['shopId'], 'reason' => $warning['reason'] ?? '', 'address' => $warning['address'] ?? '',
+                    'during' => $warning['during'] ?? '', 'at' => $warning['at']];
             }
         }
 
@@ -493,42 +508,47 @@ class PaymentHoodConnection
     // ── The call to PaymentHood ─────────────────────────────────────────
 
     /**
-     * Trades the console's code for the connection, server to server. Nothing of it is logged here: the code, the
-     * verifier and the answer (which holds the apps' keys) must never reach a log.
+     * Trades the console's code for the connection, server to server, on the merchant API: POST
+     * /v1/projects/{projectId}/connections with the code, the verifier and the protocol in its body, and no key, as the
+     * code is its own proof. Nothing of it is logged here: the code, the verifier and the answer (which holds the apps'
+     * keys) must never reach a log.
      *
      * @param callable|null $send Replaces the HTTP call in the plain-PHP checks (tests/connect-check.php).
      * @return array{httpCode: int, body: string, error: string}
      */
     public static function requestConnection(string $projectId, string $authorizationCode, string $codeVerifier, ?callable $send = null): array
     {
-        $url = PaymentHoodHandler::paymenthood_getPaymentAppBaseUrl() . '/projects/' . rawurlencode($projectId) . '/connections';
+        $path = PaymentHoodMerchantApi::ROOT . '/projects/' . rawurlencode($projectId) . '/connections';
 
-        return self::send($send, 'POST', $url, [
-            'Authorization: Bearer ' . $authorizationCode,
+        return self::send($send, 'POST', PaymentHoodMerchantApi::baseUrl() . $path, [
             'Content-Type: application/json',
             'Accept: application/json',
-        ], (string) json_encode(['codeVerifier' => $codeVerifier, 'apiVersion' => self::API_VERSION]));
+        ], (string) json_encode([
+            'authorizationCode' => $authorizationCode,
+            'codeVerifier' => $codeVerifier,
+            'apiVersion' => self::API_VERSION,
+        ]));
     }
 
     /**
-     * Subscribes an app's shop to its payment events (merchant API v2), with that app's key and its webhooks.manage
-     * scope: the callback's address, and the webhook token as the Bearer token PaymentHood sends with each event
-     * (PUT /api/apps/{appId}/shops/{shopId}/event-subscription).
+     * Subscribes an app's shop to its payment events, with that app's key and its webhooks.manage scope: the callback's
+     * address, and the webhook token as the Bearer token PaymentHood sends with each event (PUT
+     * /v1/apps/{appId}/event-subscription, the key's own shop's).
      *
+     * @param string $shopId The key's shop, as the log names it.
      * @param callable|null $send Replaces the HTTP call in the plain-PHP checks.
      */
     public static function subscribeEvents(string $appId, string $shopId, string $appKey, string $webhookToken, ?callable $send = null): bool
     {
-        $url = PaymentHoodHandler::paymenthood_getPaymentAppBaseUrl() . '/apps/' . rawurlencode($appId) . '/shops/'
-            . rawurlencode($shopId) . '/event-subscription';
-        $systemUrl = PaymentHoodHandler::getSystemUrl();
+        $url = PaymentHoodMerchantApi::baseUrl() . PaymentHoodMerchantApi::appRoute($appId, ['event-subscription']);
+        $eventsAddress = self::eventsAddress();
         $payload = [
-            'url' => rtrim((string) $systemUrl, '/') . '/modules/gateways/callback/paymenthood.php',
+            'url' => (string) $eventsAddress,
             'authorizationHeaderScheme' => 'Bearer',
             'authorizationHeaderParameter' => $webhookToken,
         ];
 
-        $reply = $systemUrl === null
+        $reply = $eventsAddress === null
             ? ['httpCode' => 0, 'body' => '', 'error' => 'WHMCS has no System URL to send events to.']
             : self::send($send, 'PUT', $url, [
                 'Authorization: Bearer ' . $appKey,
@@ -549,7 +569,7 @@ class PaymentHoodConnection
         }
 
         // An app refused as inactive is marked so, as any call's refusal marks it.
-        PaymentHoodV2::noteAppActivity($appId, 'PUT', ['status' => $reply['httpCode'], 'json' => json_decode($reply['body'], true)]);
+        PaymentHoodMerchantApi::noteAppActivity($appId, 'PUT', ['status' => $reply['httpCode'], 'json' => json_decode($reply['body'], true)]);
 
         // The webhook token is a credential, so it is kept out of the log.
         $payload['authorizationHeaderParameter'] = '[redacted]';
@@ -561,6 +581,41 @@ class PaymentHoodConnection
         ], $result);
 
         return $success;
+    }
+
+    /** This installation's events address, the gateway callback under WHMCS's System URL; null where WHMCS has none. */
+    public static function eventsAddress(): ?string
+    {
+        $systemUrl = PaymentHoodHandler::getSystemUrl();
+
+        return $systemUrl === null ? null : rtrim((string) $systemUrl, '/') . '/modules/gateways/callback/paymenthood.php';
+    }
+
+    /**
+     * Whether an events address PaymentHood gives back is this one, by the rule every PaymentHood plugin compares a
+     * callback's address by: the scheme and the host in any case, a port written as the scheme's default (443 of https,
+     * 80 of http) the same as none, and the rest (the path and the query) exactly as written, nothing decoded, so %2F is
+     * no /. http and https are two addresses, and so is another installation under the same host.
+     */
+    public static function isSameEventsAddress(string $address, string $own): bool
+    {
+        $key = self::addressKey($address);
+
+        return $key !== null && $key === self::addressKey($own);
+    }
+
+    /** An http or https address as isSameEventsAddress() compares it; null for anything else, one with a login among them. */
+    private static function addressKey(string $address): ?string
+    {
+        if (preg_match('~\A(https?)://([^/?#@:]+|\[[^\]/?#@]+\])(?::(\d*))?([/?#].*)?\z~i', $address, $match) !== 1) {
+            return null;
+        }
+
+        $scheme = strtolower($match[1]);
+        $port = ($match[3] ?? '') === '' ? null : (int) $match[3];
+        $isDefaultPort = $port === null || $port === ($scheme === 'https' ? 443 : 80);
+
+        return $scheme . '://' . strtolower($match[2]) . ($isDefaultPort ? '' : ':' . $port) . ($match[4] ?? '');
     }
 
     /**
@@ -585,7 +640,7 @@ class PaymentHoodConnection
         return $held;
     }
 
-    /** Whether a snapshot holds a key of the merchant API v2, which a disconnect retires, in either slot. */
+    /** Whether a snapshot holds a shop's key, which a disconnect retires, in either slot. */
     public static function holdsKeys(array $held): bool
     {
         foreach ($held as $app) {
@@ -597,7 +652,10 @@ class PaymentHoodConnection
         return false;
     }
 
-    /** A v2 key's mode, from its own prefix whatever slot it sits in; null for anything else (a version 1 token). */
+    /**
+     * A shop key's mode, from its own prefix whatever slot it sits in; null for anything else (a token of PaymentHood's
+     * earlier API).
+     */
     public static function keyMode(string $key): ?string
     {
         foreach (['live' => 'ph_live_', 'sandbox' => 'ph_sandbox_'] as $mode => $prefix) {
@@ -610,25 +668,38 @@ class PaymentHoodConnection
     }
 
     /**
-     * Ends each held app's shop's event subscription and then has the app's key retire itself at PaymentHood, the live
-     * slot's, then the sandbox slot's, so that a key the store no longer holds is no key at PaymentHood either, and no
-     * event is sent on to a callback that now refuses it: at a disconnect, and at a connect for the keys its connection
-     * replaces. Every key's form and mode is read before any call: a v2 key is retired whatever slot it sits in, by its
-     * own mode, and a version 1 token, kept by a connection of a version before 1.5.0, is never sent. Each step gets a
-     * line in the module log, with the app id, the status and a reason of this plugin's own, never anything of an answer.
+     * Ends each held app's shop's event subscription and has the app's key retire itself at PaymentHood, the live slot's,
+     * then the sandbox slot's, so that a key the store no longer holds is no key at PaymentHood either, and no event is
+     * sent on to a callback that now refuses it: at a disconnect, and at a connect for the keys its connection replaces,
+     * before the new shops are subscribed.
+     *
+     * A copy of the store (a staging site made from its database) holds the store's own keys, and another store may have
+     * taken the shop, so whose the shop's events are decides, read first with the key (readSubscription()): posted to this
+     * site, the subscription is ended and the key retired; posted to another site's address, neither is touched, as that
+     * site pays with the same key; with no subscription, the key is retired; a key refused (401) works no more, so there is
+     * nothing to retire; and where the read does not say, neither is touched. What is left is told in one sentence; the
+     * connection here is cleared all the same, by the caller.
+     *
+     * Every key's form and mode is read before any call: a shop's key is retired whatever slot it sits in, named by its own
+     * mode, under its slot's app id (one with no app id is not sent: the merchant API names the app in the path), and a
+     * token kept by a connection of a version before 1.5.0 is never sent. Each step gets a line in the module log, with
+     * the app id, the status and a reason of this plugin's own, never anything of an answer.
      *
      * @param array $held What heldApps() gave.
      * @param array|null $replacedBy At a connect, the connection that replaces the held one (parseConnection()): a shop it
      *                               subscribes again is not ended, as its new subscription replaces the old one and an
      *                               end would drop the events in between, and a key it stores is never retired.
      * @param callable|null $send Replaces the HTTP calls in the plain-PHP checks.
-     * @return array<int, array{warning: string, app: string, appId: string, shopId: string}> What could not be confirmed:
-     *         a shop's events not stopped ('events') and a key not retired ('key'), the app named by its key's mode.
+     * @return array<int, array> What the admin is told, each app named by its key's mode: a shop's events not confirmed
+     *         stopped ('events'), a key not confirmed retired ('key'), and a key and events left as they were ('left', with
+     *         its reason, the other site's address where that is why, and the action, disconnect or connect).
      */
     public static function retireKeys(int $adminId, array $held, ?array $replacedBy = null, ?callable $send = null): array
     {
         // The log says which action retired the keys: disconnect_key_retirement, connect_key_retirement, and so on.
         $during = $replacedBy === null ? 'disconnect' : 'connect';
+        $endAction = $during . '_event_subscription_end';
+        $keyAction = $during . '_key_retirement';
 
         $keys = [];
         foreach (['live', 'sandbox'] as $slot) {
@@ -641,8 +712,7 @@ class PaymentHoodConnection
             $mode = self::keyMode($key);
             $request = ['adminId' => $adminId, 'app' => $mode ?? $slot, 'appId' => $appId, 'shopId' => $held[$slot]['shopId'] ?? ''];
             if ($mode === null) {
-                PaymentHoodHandler::safeLogModuleCall($during . '_key_retirement', $request,
-                    ['result' => 'not_sent', 'reason' => 'not_a_v2_key']);
+                PaymentHoodHandler::safeLogModuleCall($keyAction, $request, ['result' => 'not_sent', 'reason' => 'outdated_key']);
                 continue;
             }
 
@@ -659,29 +729,59 @@ class PaymentHoodConnection
                 'appId' => self::isAppId($request['appId']) ? $request['appId'] : '',
                 'shopId' => self::isProjectId($request['shopId']) ? $request['shopId'] : '',
             ];
+            $isSameShop = $new !== null && strcasecmp($new['appId'], $request['appId']) === 0
+                && strcasecmp($new['shopId'], $request['shopId']) === 0;
+            $isKeyKept = $new !== null && $new['token'] === $step['key'];
+
+            // A key the new connection holds, of a shop it subscribes again: nothing of it is ended or retired.
+            if ($isSameShop && $isKeyKept) {
+                PaymentHoodHandler::safeLogModuleCall($endAction, $request, ['result' => 'not_sent', 'reason' => 'same_shop']);
+                PaymentHoodHandler::safeLogModuleCall($keyAction, $request, ['result' => 'not_sent', 'reason' => 'key_kept']);
+                continue;
+            }
+
+            $whose = self::isAppId($request['appId'])
+                ? self::readSubscription($request['appId'], $step['key'], $send)
+                : ['state' => 'no_app_id', 'httpCode' => 0, 'address' => ''];
+            if ($whose['state'] !== 'own' && $whose['state'] !== 'none') {
+                $line = ['result' => 'not_sent'] + ($whose['state'] === 'unread' ? ['httpCode' => $whose['httpCode']] : []) + ['reason' => [
+                    'refused' => 'key_refused',
+                    'another' => 'another_address',
+                    'unread' => 'subscription_not_read',
+                    'no_system_url' => 'no_system_url',
+                    'no_app_id' => 'no_app_id',
+                ][$whose['state']]];
+                PaymentHoodHandler::safeLogModuleCall($endAction, $request, $line);
+                PaymentHoodHandler::safeLogModuleCall($keyAction, $request, $line);
+                // A refused key works no more: there is nothing left to tell of.
+                if ($whose['state'] !== 'refused') {
+                    $warnings[] = ['warning' => 'left', 'reason' => $line['reason'], 'address' => $whose['address'], 'during' => $during]
+                        + $warning;
+                }
+                continue;
+            }
 
             // Ended while the key can still end it, and whatever comes of it the key is retired after.
-            if ($new !== null && strcasecmp($new['appId'], $request['appId']) === 0 && strcasecmp($new['shopId'], $request['shopId']) === 0) {
-                PaymentHoodHandler::safeLogModuleCall($during . '_event_subscription_end', $request,
-                    ['result' => 'not_sent', 'reason' => 'same_shop']);
-            } elseif (!self::endEventSubscription($during . '_event_subscription_end', $request, $step['key'], $send)) {
+            if ($whose['state'] === 'none') {
+                PaymentHoodHandler::safeLogModuleCall($endAction, $request, ['result' => 'not_sent', 'reason' => 'no_subscription']);
+            } elseif ($isSameShop) {
+                PaymentHoodHandler::safeLogModuleCall($endAction, $request, ['result' => 'not_sent', 'reason' => 'same_shop']);
+            } elseif (!self::endSubscription($endAction, $request, $step['key'], $send)) {
                 $warnings[] = ['warning' => 'events'] + $warning;
             }
 
-            if ($new !== null && $new['token'] === $step['key']) {
-                PaymentHoodHandler::safeLogModuleCall($during . '_key_retirement', $request,
-                    ['result' => 'not_sent', 'reason' => 'key_kept']);
+            if ($isKeyKept) {
+                PaymentHoodHandler::safeLogModuleCall($keyAction, $request, ['result' => 'not_sent', 'reason' => 'key_kept']);
                 continue;
             }
 
-            $httpCode = self::retireKey($step['key'], $send);
+            $httpCode = self::retireKey($request['appId'], $step['key'], $send);
             if ($httpCode === 204) {
-                PaymentHoodHandler::safeLogModuleCall($during . '_key_retirement', $request,
-                    ['result' => 'retired', 'httpCode' => $httpCode]);
+                PaymentHoodHandler::safeLogModuleCall($keyAction, $request, ['result' => 'retired', 'httpCode' => $httpCode]);
                 continue;
             }
 
-            PaymentHoodHandler::safeLogModuleCall($during . '_key_retirement', $request,
+            PaymentHoodHandler::safeLogModuleCall($keyAction, $request,
                 ['result' => 'not_retired', 'httpCode' => $httpCode, 'reason' => self::failureReason($httpCode)]);
             $warnings[] = ['warning' => 'key'] + $warning;
         }
@@ -690,40 +790,74 @@ class PaymentHoodConnection
     }
 
     /**
-     * Retires a shop's key at PaymentHood with the key itself: DELETE /api/shop-keys/current. PaymentHood answers 204 for a
-     * key it retired now or before, and only that counts: anything else, no answer among them, leaves the store unable to
-     * tell, as a lost answer may follow a key retired.
+     * Retires a shop's key at PaymentHood with the key itself, under its app's id: DELETE /v1/apps/{appId}/key.
+     * PaymentHood answers 204 for a key it retired now or before, and only that counts: anything else, no answer among
+     * them, leaves the store unable to tell, as a lost answer may follow a key retired.
      *
      * @param callable|null $send Replaces the HTTP call in the plain-PHP checks.
      * @return int PaymentHood's status; 0 where it did not answer.
      */
-    public static function retireKey(string $key, ?callable $send = null): int
+    public static function retireKey(string $appId, string $key, ?callable $send = null): int
     {
-        return self::send($send, 'DELETE', PaymentHoodHandler::paymenthood_getPaymentAppBaseUrl() . '/shop-keys/current', [
+        return self::send($send, 'DELETE', PaymentHoodMerchantApi::baseUrl() . PaymentHoodMerchantApi::appRoute($appId, ['key']), [
             'Authorization: Bearer ' . $key,
             'Accept: application/json',
         ], '', self::RETIRE_TIMEOUT)['httpCode'];
     }
 
     /**
-     * Ends a shop's event subscription with its app's key, as subscribeEvents() made it, with no address: PUT
-     * /api/apps/{appId}/shops/{shopId}/event-subscription with {"url":null}. Only a 200 confirms it; a shop whose app or
-     * shop id is not known is not asked.
+     * Whose a shop's events are, read with its key before anything of it is ended or retired: GET
+     * /v1/apps/{appId}/event-subscription, the key's own shop's, 5 seconds at most. own: they are posted to this site
+     * (isSameEventsAddress()); another: to another site's address, given; none: the shop has no subscription; refused: the
+     * key is refused (401), as it works no more; no_system_url: they are posted somewhere, and WHMCS has no System URL to
+     * tell this site's address by; unread: no answer says (none, a timeout, a 5xx or another status, or an answer that is
+     * no subscription).
+     *
+     * @param callable|null $send Replaces the HTTP call in the plain-PHP checks.
+     * @return array{state: string, httpCode: int, address: string}
+     */
+    private static function readSubscription(string $appId, string $key, ?callable $send): array
+    {
+        $reply = self::send($send, 'GET', PaymentHoodMerchantApi::baseUrl() . PaymentHoodMerchantApi::appRoute($appId, ['event-subscription']), [
+            'Authorization: Bearer ' . $key,
+            'Accept: application/json',
+        ], '', self::SUBSCRIPTION_READ_TIMEOUT);
+        $read = ['state' => 'unread', 'httpCode' => $reply['httpCode'], 'address' => ''];
+        if ($reply['httpCode'] === 401) {
+            return ['state' => 'refused'] + $read;
+        }
+
+        $subscription = $reply['httpCode'] === 200 ? json_decode($reply['body'], true) : null;
+        $address = is_array($subscription) ? ($subscription['url'] ?? null) : null;
+        if (!is_array($subscription) || !array_key_exists('url', $subscription) || ($address !== null && !is_string($address))) {
+            return $read;
+        }
+
+        if ($address === null || trim($address) === '') {
+            return ['state' => 'none'] + $read;
+        }
+
+        $own = self::eventsAddress();
+        if ($own === null) {
+            return ['state' => 'no_system_url'] + $read;
+        }
+
+        return self::isSameEventsAddress($address, $own)
+            ? ['state' => 'own'] + $read
+            : ['state' => 'another', 'address' => substr($address, 0, 500)] + $read;
+    }
+
+    /**
+     * Ends a shop's event subscription that posts to this site, with its key, as subscribeEvents() made it, with no
+     * address: PUT /v1/apps/{appId}/event-subscription with {"url":null}, the key's own shop's. Only a 200 confirms it.
      *
      * @param string $action The module log's action for it.
      * @param array{adminId: int, app: string, appId: string, shopId: string} $request The app, as its log line names it.
      * @param callable|null $send Replaces the HTTP call in the plain-PHP checks.
      */
-    private static function endEventSubscription(string $action, array $request, string $key, ?callable $send): bool
+    private static function endSubscription(string $action, array $request, string $key, ?callable $send): bool
     {
-        $unknown = !self::isAppId($request['appId']) ? 'no_app_id' : (!self::isProjectId($request['shopId']) ? 'no_shop_id' : '');
-        if ($unknown !== '') {
-            PaymentHoodHandler::safeLogModuleCall($action, $request, ['result' => 'not_sent', 'reason' => $unknown]);
-            return false;
-        }
-
-        $url = PaymentHoodHandler::paymenthood_getPaymentAppBaseUrl() . '/apps/' . rawurlencode($request['appId']) . '/shops/'
-            . rawurlencode($request['shopId']) . '/event-subscription';
+        $url = PaymentHoodMerchantApi::baseUrl() . PaymentHoodMerchantApi::appRoute($request['appId'], ['event-subscription']);
         $httpCode = self::send($send, 'PUT', $url, [
             'Authorization: Bearer ' . $key,
             'Content-Type: application/json',
@@ -736,6 +870,18 @@ class PaymentHoodConnection
             : ['result' => 'not_ended', 'httpCode' => $httpCode, 'reason' => self::failureReason($httpCode)]);
 
         return $ended;
+    }
+
+    /**
+     * How the page names another site's events address: its host, as the admin knows a site by, or the whole address
+     * where the host is this site's own (another installation under it).
+     */
+    public static function addressShown(string $address): string
+    {
+        $host = parse_url($address, PHP_URL_HOST);
+        $own = parse_url((string) self::eventsAddress(), PHP_URL_HOST);
+
+        return is_string($host) && $host !== '' && strcasecmp($host, is_string($own) ? $own : '') !== 0 ? strtolower($host) : $address;
     }
 
     /**
@@ -755,7 +901,7 @@ class PaymentHoodConnection
      * @return array{httpCode: int, body: string, error: string}
      */
     private static function send(?callable $send, string $method, string $url, array $headers, string $body,
-        int $timeout = PaymentHoodV2::TIMEOUT): array
+        int $timeout = PaymentHoodMerchantApi::TIMEOUT): array
     {
         $reply = $send !== null
             ? $send($method, $url, $headers, $body, $timeout)
@@ -770,17 +916,17 @@ class PaymentHoodConnection
 
     /**
      * What cURL is given for a call: no redirect followed, as each call carries a key or a code, and its time limit
-     * (connecting takes at most PaymentHoodV2's 10 seconds of it). A call without a body sends none, where cURL would
-     * send an empty form.
+     * (connecting takes at most PaymentHoodMerchantApi's 10 seconds of it). A call without a body sends none, where cURL
+     * would send an empty form.
      */
-    public static function curlOptions(string $method, array $headers, string $body, int $timeout = PaymentHoodV2::TIMEOUT): array
+    public static function curlOptions(string $method, array $headers, string $body, int $timeout = PaymentHoodMerchantApi::TIMEOUT): array
     {
         $options = [
             CURLOPT_RETURNTRANSFER => true,
             CURLOPT_CUSTOMREQUEST => $method,
             CURLOPT_HTTPHEADER => $headers,
             CURLOPT_FOLLOWLOCATION => false,
-            CURLOPT_CONNECTTIMEOUT => min(PaymentHoodV2::CONNECT_TIMEOUT, $timeout),
+            CURLOPT_CONNECTTIMEOUT => min(PaymentHoodMerchantApi::CONNECT_TIMEOUT, $timeout),
             CURLOPT_TIMEOUT => $timeout,
         ];
         if ($body !== '') {
@@ -810,7 +956,8 @@ class PaymentHoodConnection
 
     /**
      * Stores a connection: the project, both apps with their keys, shops and signing secrets, and the webhook token, in
-     * one database transaction, so that all of it is stored or none of it.
+     * one database transaction, so that all of it is stored or none of it. The answers kept of the apps' ways to pay
+     * (PaymentHoodHandler::checkoutOffer()) go with the keys that read them.
      *
      * Two things are decided here, from what was stored before:
      * - the webhook token is kept only for the project that is already connected (see canKeepWebhookToken());
@@ -857,6 +1004,8 @@ class PaymentHoodConnection
                 self::writeSetting('activated', '0');
             }
             self::deleteConnectionSettings();
+            // What was kept of the apps' ways to pay was read with the keys this connection replaces.
+            self::deleteSetting(PaymentHoodHandler::CHECKOUT_OFFER_SETTING);
             foreach ($settings as $setting => $value) {
                 self::writeSetting($setting, $value);
             }
@@ -910,11 +1059,16 @@ class PaymentHoodConnection
     private static function deleteConnectionSettings(): void
     {
         foreach (self::CONNECTION_SETTINGS as $setting) {
-            Capsule::table('tblpaymentgateways')
-                ->where('gateway', PaymentHoodHandler::PAYMENTHOOD_GATEWAY)
-                ->whereRaw('LOWER(setting) = ?', [strtolower($setting)])
-                ->delete();
+            self::deleteSetting($setting);
         }
+    }
+
+    private static function deleteSetting(string $setting): void
+    {
+        Capsule::table('tblpaymentgateways')
+            ->where('gateway', PaymentHoodHandler::PAYMENTHOOD_GATEWAY)
+            ->whereRaw('LOWER(setting) = ?', [strtolower($setting)])
+            ->delete();
     }
 
     /** A gateway setting's stored value, or null when there is no such row. A database error is not hidden. */

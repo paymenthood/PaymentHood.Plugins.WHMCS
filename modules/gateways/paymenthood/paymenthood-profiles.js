@@ -4,6 +4,7 @@
     var checkoutMessage = config.checkoutMessage || '';
     var ajaxUrl = config.ajaxUrl || '';
     var iconProxyBase = config.iconProxyBase || '';
+    var iconProxyHosts = config.iconProxyHosts || [];
     var templateUrl = config.templateUrl || '';
 
     // ── HTML Template engine ────────────────────────────────────────────
@@ -95,14 +96,14 @@
     }
 
     function getProviderIconUrl(profile) {
-        if (!profile || !profile.paymentProvider) {
+        if (!profile || !profile.provider) {
             return '';
         }
 
-        // Always use iconUri1 (light mode) since WHMCS checkout has light background
-        var light = profile.paymentProvider.iconUri1 || '';
-        var dark = profile.paymentProvider.iconUri2 || '';
-        
+        // Always use the light logo since WHMCS checkout has light background
+        var light = profile.provider.logo || '';
+        var dark = profile.provider.darkLogo || '';
+
         return light || dark || '';
     }
 
@@ -117,21 +118,27 @@
         return url;
     }
 
-    /** Is this the synthesized card row (as opposed to a hosted-page provider)? */
+    /** Is this the card row (as opposed to a provider's own page)? */
     function isCardProfile(profile) {
-        if (!profile) {
-            return false;
-        }
-        var method = String(profile.checkoutMethod || '').toLowerCase();
-        var provider = String((profile.paymentProvider && profile.paymentProvider.provider) || '').toLowerCase();
-        return method === 'creditcard' || provider === 'creditcard';
+        return !!profile && profile.wayToPay === 'card';
     }
 
+    /** Is this the bank account row, which, as the card row, has no provider's logo? */
+    function isBankAccountProfile(profile) {
+        return !!profile && profile.wayToPay === 'bankAccount';
+    }
+
+    // A logo goes through the store's icon proxy only from a host the proxy fetches from; one on any other host (a
+    // white-label checkout's own domain) is loaded as it is, as the proxy would refuse it.
     function getProxiedIconUrl(url) {
         if (!url) {
             return '';
         }
-        return iconProxyBase + encodeURIComponent(url);
+
+        var link = document.createElement('a');
+        link.href = url;
+        var host = String(link.hostname || '').toLowerCase();
+        return iconProxyHosts.indexOf(host) !== -1 ? iconProxyBase + encodeURIComponent(url) : url;
     }
 
     function escapeHtml(str) {
@@ -656,10 +663,9 @@
             count: profilesList ? profilesList.length : 0
         }, {});
 
-        // Show profiles when we have at least a name to display.
-        // Some profiles may not include paymentProvider.provider but do have paymentProfileName.
+        // Show profiles when we have at least a name to display: the row's own, or its provider's.
         var supportedProfiles = (profilesList || []).filter(function(p) {
-            return p && (p.paymentProfileName || (p.paymentProvider && p.paymentProvider.provider));
+            return p && (p.name || (p.provider && p.provider.name));
         });
         
         logToServer('supported_profiles', {
@@ -686,12 +692,12 @@
         var listEl = wrapperDiv.querySelector('[data-ph-list]');
 
         supportedProfiles.forEach(function(profile) {
-            var profileId = profile.paymentProfileId || profile.checkoutMethod || '';
+            var profileId = profile.id || profile.wayToPay || '';
             var directIconUrl = normalizeUrl(getProviderIconUrl(profile));
             var proxyIconUrl = getProxiedIconUrl(directIconUrl);
-            var providerName = (profile.paymentProvider && profile.paymentProvider.provider) ? profile.paymentProvider.provider : '';
-            var profileName = profile.paymentProfileName;
-            var displayName = profileName || '';
+            var providerName = (profile.provider && profile.provider.name) ? profile.provider.name : '';
+            var profileName = profile.name;
+            var displayName = profileName || providerName;
 
             var itemFrag = getTemplate('ph-tpl-profile-item', {
                 profileId: String(profileId),
@@ -720,9 +726,11 @@
                             }
                         }
                     } else if (isCardProfile(profile)) {
-                        // The API returned no artwork for the card row. Draw our
-                        // own rather than leaving the row iconless.
+                        // The card row has no logo. Draw our own rather than
+                        // leaving the row iconless.
                         iconFrag = getTemplate('ph-tpl-profile-icon-builtin');
+                    } else if (isBankAccountProfile(profile)) {
+                        iconFrag = getTemplate('ph-tpl-profile-icon-bank');
                     }
 
                     if (iconFrag) {
