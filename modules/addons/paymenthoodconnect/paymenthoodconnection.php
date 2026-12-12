@@ -89,13 +89,14 @@ class PaymentHoodConnection
      *
      * @return array{state: string, codeVerifier: string, adminId: int, createdAt: int}
      */
-    public static function newPendingConnect(int $adminId, int $now): array
+    public static function newPendingConnect(int $adminId, int $now, ?string $host = null): array
     {
         return [
             'state' => bin2hex(random_bytes(32)),
             'codeVerifier' => self::base64UrlEncode(random_bytes(32)),
             'adminId' => $adminId,
             'createdAt' => $now,
+            'host' => $host,
         ];
     }
 
@@ -583,6 +584,47 @@ class PaymentHoodConnection
         return $success;
     }
 
+    /**
+     * The host the admin's request came to, as the browser named it: "shop.example.com", with ":8443" where it named a
+     * port other than 80 or 443, from a proxy's X-Forwarded-Host where one gives it, else the Host header; null where the
+     * request names none (a command line, the cron), or names none in the form of a host.
+     */
+    public static function requestHost(array $server): ?string
+    {
+        foreach (['HTTP_X_FORWARDED_HOST', 'HTTP_HOST'] as $header) {
+            $value = isset($server[$header]) && is_string($server[$header]) ? trim(explode(',', $server[$header])[0]) : '';
+            if ($value !== '') {
+                return self::hostKey($value);
+            }
+        }
+
+        return null;
+    }
+
+    /** The host WHMCS's System URL names, as requestHost() writes a host; null where WHMCS has no System URL of a host. */
+    public static function systemHost(): ?string
+    {
+        $systemUrl = PaymentHoodHandler::getSystemUrl();
+        $parts = $systemUrl !== null ? parse_url($systemUrl) : false;
+        if (!is_array($parts) || !isset($parts['host'])) {
+            return null;
+        }
+
+        return self::hostKey($parts['host'] . (isset($parts['port']) ? ':' . $parts['port'] : ''));
+    }
+
+    /** A host and its port as compared: in lower case, no port where it is 80 or 443; null for text that is no such host. */
+    private static function hostKey(string $host): ?string
+    {
+        if (preg_match('~\A([a-z0-9.-]+|\[[0-9a-f:.]+\])(?::(\d{1,5}))?\z~i', $host, $match) !== 1) {
+            return null;
+        }
+
+        $port = ($match[2] ?? '') === '' ? null : (int) $match[2];
+
+        return strtolower($match[1]) . ($port === null || $port === 80 || $port === 443 ? '' : ':' . $port);
+    }
+
     /** This installation's events address, the gateway callback under WHMCS's System URL; null where WHMCS has none. */
     public static function eventsAddress(): ?string
     {
@@ -677,8 +719,10 @@ class PaymentHoodConnection
      * taken the shop, so whose the shop's events are decides, read first with the key (readSubscription()): posted to this
      * site, the subscription is ended and the key retired; posted to another site's address, neither is touched, as that
      * site pays with the same key; with no subscription, the key is retired; a key refused (401) works no more, so there is
-     * nothing to retire; and where the read does not say, neither is touched. What is left is told in one sentence; the
-     * connection here is cleared all the same, by the caller.
+     * nothing to retire; and where the read does not say, neither is touched. This site is the one the System URL names
+     * only where the admin's request came to its host: a copy carries the store's System URL too, so one reached at
+     * another host, or at none known, touches neither. What is left is told in one sentence; the connection here is
+     * cleared all the same, by the caller.
      *
      * Every key's form and mode is read before any call: a shop's key is retired whatever slot it sits in, named by its own
      * mode, under its slot's app id (one with no app id is not sent: the merchant API names the app in the path), and a
@@ -686,6 +730,8 @@ class PaymentHoodConnection
      * the app id, the status and a reason of this plugin's own, never anything of an answer.
      *
      * @param array $held What heldApps() gave.
+     * @param string|null $requestHost The host the admin's request came to (requestHost()): the disconnect's, or the one that
+     *                                 started the connect; null where none is known.
      * @param array|null $replacedBy At a connect, the connection that replaces the held one (parseConnection()): a shop it
      *                               subscribes again is not ended, as its new subscription replaces the old one and an
      *                               end would drop the events in between, and a key it stores is never retired.
@@ -694,12 +740,23 @@ class PaymentHoodConnection
      *         stopped ('events'), a key not confirmed retired ('key'), and a key and events left as they were ('left', with
      *         its reason, the other site's address where that is why, and the action, disconnect or connect).
      */
-    public static function retireKeys(int $adminId, array $held, ?array $replacedBy = null, ?callable $send = null): array
+    public static function retireKeys(int $adminId, array $held, ?string $requestHost, ?array $replacedBy = null,
+        ?callable $send = null): array
     {
         // The log says which action retired the keys: disconnect_key_retirement, connect_key_retirement, and so on.
         $during = $replacedBy === null ? 'disconnect' : 'connect';
         $endAction = $during . '_event_subscription_end';
         $keyAction = $during . '_key_retirement';
+
+        // Whether this site is the one WHMCS's System URL names: a copy made from the store's database names the store's.
+        $systemHost = self::systemHost();
+        if ($systemHost === null) {
+            $site = 'no_system_url';
+        } elseif ($requestHost === null) {
+            $site = 'no_request_host';
+        } else {
+            $site = $requestHost === $systemHost ? 'same' : 'another_host';
+        }
 
         $keys = [];
         foreach (['live', 'sandbox'] as $slot) {
@@ -743,11 +800,18 @@ class PaymentHoodConnection
             $whose = self::isAppId($request['appId'])
                 ? self::readSubscription($request['appId'], $step['key'], $send)
                 : ['state' => 'no_app_id', 'httpCode' => 0, 'address' => ''];
+            // Only the site the System URL names ends this site's events and retires a key: a copy holds both of the store's.
+            if (($whose['state'] === 'own' || $whose['state'] === 'none') && $site !== 'same') {
+                $whose = ['state' => $site, 'httpCode' => $whose['httpCode'], 'address' => $site === 'another_host' ? (string) $requestHost : ''];
+            }
+
             if ($whose['state'] !== 'own' && $whose['state'] !== 'none') {
                 $line = ['result' => 'not_sent'] + ($whose['state'] === 'unread' ? ['httpCode' => $whose['httpCode']] : []) + ['reason' => [
                     'refused' => 'key_refused',
                     'another' => 'another_address',
                     'unread' => 'subscription_not_read',
+                    'another_host' => 'another_host',
+                    'no_request_host' => 'no_request_host',
                     'no_system_url' => 'no_system_url',
                     'no_app_id' => 'no_app_id',
                 ][$whose['state']]];

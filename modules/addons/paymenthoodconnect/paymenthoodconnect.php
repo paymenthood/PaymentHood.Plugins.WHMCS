@@ -145,7 +145,8 @@ function paymenthoodconnect_start(int $adminId): array
         return paymenthoodconnect_refuse($adminId, 'cannot_start');
     }
 
-    $pending = PaymentHoodConnection::newPendingConnect($adminId, time());
+    // The host the admin starts the connect at: a copy of the store is told from the store by it (retireKeys()).
+    $pending = PaymentHoodConnection::newPendingConnect($adminId, time(), PaymentHoodConnection::requestHost($_SERVER));
     $returnUrl = PaymentHoodConnection::buildReturnUrl(
         PaymentHoodHandler::getSystemUrl(),
         PaymentHoodConnection::adminFolderName(),
@@ -202,6 +203,8 @@ function paymenthoodconnect_callback(int $adminId, ?callable $send = null): arra
     // answer turns out to be: its verifier is read, it is removed for good, and only then is PaymentHood called. A
     // callback works once.
     $codeVerifier = $pending['codeVerifier'];
+    // The host the connect was started at: the console sends every connect back to the System URL's, a copy's too.
+    $startHost = isset($pending['host']) && is_string($pending['host']) ? $pending['host'] : null;
     PaymentHoodConnection::removePendingConnect(true);
 
     if (paymenthoodconnect_param($_GET, 'error') !== '') {
@@ -245,7 +248,7 @@ function paymenthoodconnect_callback(int $adminId, ?callable $send = null): arra
     // The replaced keys are retired once the new ones are stored, not before: a store that failed keeps its connection,
     // working, with its keys. They go before the new shops are subscribed, so an old shop's end can't follow its new
     // subscription; whatever PaymentHood says of them, the new connection goes on.
-    $warnings = PaymentHoodConnection::retireKeys($adminId, $replaced, $connection, $send);
+    $warnings = PaymentHoodConnection::retireKeys($adminId, $replaced, $startHost, $connection, $send);
     PaymentHoodConnection::keepWarnings($warnings, time());
 
     // What a connect does once the keys are stored: each shop is subscribed to its payment events.
@@ -309,7 +312,7 @@ function paymenthoodconnect_disconnect(int $adminId, ?callable $send = null): ar
     } catch (\Throwable $e) {
         return paymenthoodconnect_refuse($adminId, 'disconnect_failed', ['exception' => get_class($e)]);
     }
-    $warnings = PaymentHoodConnection::retireKeys($adminId, $snapshot, null, $send);
+    $warnings = PaymentHoodConnection::retireKeys($adminId, $snapshot, PaymentHoodConnection::requestHost($_SERVER), null, $send);
     $now = time();
     PaymentHoodConnection::keepWarnings($warnings, $now);
     // A disconnect that finds no key (sent twice, say) shows the warnings still waiting, never hides them.
@@ -425,6 +428,14 @@ function paymenthoodconnect_retirementWarning(array $warning): string
             case 'another_address':
                 $why = $escape("PaymentHood sends the events of the $app app's shop to "
                     . PaymentHoodConnection::addressShown($warning['address']) . ', so its key and events were left as they were');
+                break;
+            case 'another_host':
+                $why = $escape("This site is reached at {$warning['address']}, though WHMCS's System URL names "
+                    . PaymentHoodConnection::systemHost() . ", so the key and events of the $app app's shop were left as they were");
+                break;
+            case 'no_request_host':
+                $why = $escape("This site could not tell the host it was reached at, so the key and events of the $app app's shop "
+                    . 'were left as they were') . $see;
                 break;
             case 'no_system_url':
                 $why = $escape("WHMCS has no System URL to tell this site's events address by, so the key and events of the $app "

@@ -49,11 +49,16 @@ function sorted(array $values): array
 }
 
 /** A request as PHP would hand it to the page. */
-function request(string $method, array $get = [], array $post = []): void
+/** An admin's request, to the host the admin's browser names: the System URL's, unless a check names another. */
+function request(string $method, array $get = [], array $post = [], ?string $host = 'shop.example.com'): void
 {
     $_SERVER['REQUEST_METHOD'] = $method;
     $_GET = $get;
     $_POST = $post;
+    unset($_SERVER['HTTP_X_FORWARDED_HOST'], $_SERVER['HTTP_HOST']);
+    if ($host !== null) {
+        $_SERVER['HTTP_HOST'] = $host;
+    }
 }
 
 /** An app's key as a connect answers it: a shop's key ("ph_..."), or a token of PaymentHood's earlier API, as before 1.5.0. */
@@ -304,6 +309,10 @@ function leftWords(string $app, string $reason, string $address = '', string $do
             . "were left as they were (see its shop's page)",
         'no_app_id' => "This site does not hold the $app app's id, so its key and the events of its shop were left as they were (see its "
             . "shop's page)",
+        'another_host' => "This site is reached at $address, though WHMCS's System URL names shop.example.com, so the key and events of "
+            . "the $app app's shop were left as they were",
+        'no_request_host' => "This site could not tell the host it was reached at, so the key and events of the $app app's shop were left "
+            . "as they were (see its shop's page)",
     ][$reason];
 
     return "$why; only this site's connection was $done.";
@@ -317,11 +326,11 @@ function keyWarning(string $app): string
 }
 
 /** Starts a connect as the admin; gives the action's result and the pending connect it left in the session. */
-function startConnect(int $adminId): array
+function startConnect(int $adminId, ?string $host = 'shop.example.com'): array
 {
     global $secrets;
 
-    request('POST', [], ['token' => $GLOBALS['paymenthoodTestCsrfToken'], 'paymenthood_action' => 'connect']);
+    request('POST', [], ['token' => $GLOBALS['paymenthoodTestCsrfToken'], 'paymenthood_action' => 'connect'], $host);
     $result = paymenthoodconnect_start($adminId);
     $pending = PaymentHoodConnection::readPendingConnect();
     if (is_array($pending)) {
@@ -1332,6 +1341,68 @@ expectSame('with no System URL whose the shops\' events are can\'t be told: neit
 Capsule::table('tblconfiguration')->insert(['setting' => 'SystemURL', 'value' => 'https://shop.example.com/whmcs/']);
 connectToB();
 
+// A copy made from the store's database carries the store's System URL: the host the admin's request came to tells them apart.
+expectSame('the host a request came to is the browser\'s, as a proxy passes it on, in lower case, with a port other than 80 or 443; none '
+    . 'where the request names none, or names no host', [
+    'shop.example.com', 'shop.example.com', 'shop.example.com:8443', 'staging.shop.example.com', 'shop.example.com', null, null, '[::1]:8080',
+], [
+    PaymentHoodConnection::requestHost(['HTTP_HOST' => 'Shop.Example.COM']),
+    PaymentHoodConnection::requestHost(['HTTP_HOST' => 'shop.example.com:443']),
+    PaymentHoodConnection::requestHost(['HTTP_HOST' => 'shop.example.com:8443']),
+    PaymentHoodConnection::requestHost(['HTTP_HOST' => '10.0.0.5:8080', 'HTTP_X_FORWARDED_HOST' => 'staging.shop.example.com, 10.0.0.5']),
+    PaymentHoodConnection::requestHost(['HTTP_HOST' => 'shop.example.com', 'HTTP_X_FORWARDED_HOST' => ' ']),
+    PaymentHoodConnection::requestHost([]),
+    PaymentHoodConnection::requestHost(['HTTP_HOST' => 'shop.example.com/admin']),
+    PaymentHoodConnection::requestHost(['HTTP_HOST' => '[::1]:8080']),
+]);
+
+ageWarnings();
+$paymentHood = new FakePaymentHood();
+$paymentHood->subscriptionReplies['app-b_sandbox'] = FakePaymentHood::subscription(null);
+$logFrom = count($GLOBALS['paymenthoodTestLog']);
+request('POST', [], ['paymenthood_action' => 'disconnect', 'token' => $csrf], 'staging.shop.example.com');
+$copyLine = function (string $app) use ($admin): array {
+    return ['adminId' => $admin, 'app' => $app, 'appId' => $app === 'live' ? 'app-b' : 'app-b_sandbox',
+        'shopId' => shopId($app, 'b'), 'result' => 'not_sent', 'reason' => 'another_host'];
+};
+expectSame('a copy of the store with its System URL, reached at another host, takes the shop\'s events posted to that URL for the store\'s: '
+    . 'neither they nor the keys are touched, a shop with no subscription\'s key neither, and the connection here is cleared all the same',
+    [['notice' => 'disconnected', 'warnings' => true], disconnectCalls(['live' => 'left', 'sandbox' => 'left']), [], '0',
+        [$copyLine('live'), $copyLine('sandbox')], [$copyLine('live'), $copyLine('sandbox')]],
+    [paymenthoodconnect_disconnect($admin, $paymentHood), $paymentHood->methodsAndKeys(),
+        array_intersect_key(Capsule::settings(), $connectionSettings), Capsule::setting('activated'),
+        subscriptionEnds($logFrom), retirements($logFrom)]);
+$warningPage = page(['paymenthood_notice' => 'disconnected', 'paymenthood_warnings' => '1']);
+$warningPages .= $warningPage;
+expectSame('and the page says so of each, in one sentence naming both hosts', [
+    ['left', 'live', leftWords('Live', 'another_host', 'staging.shop.example.com'), null],
+    ['left', 'sandbox', leftWords('Sandbox', 'another_host', 'staging.shop.example.com'), null],
+], warnings($warningPage));
+connectToB();
+
+ageWarnings();
+$paymentHood = new FakePaymentHood();
+$logFrom = count($GLOBALS['paymenthoodTestLog']);
+request('POST', [], ['paymenthood_action' => 'disconnect', 'token' => $csrf], null);
+expectSame('a disconnect whose request names no host can\'t tell this site from a copy: neither the events nor the keys are touched, '
+    . 'and the page says so', [['notice' => 'disconnected', 'warnings' => true], disconnectCalls(['live' => 'left', 'sandbox' => 'left']),
+        [['not_sent', 'no_request_host'], ['not_sent', 'no_request_host']],
+        [['left', 'live', leftWords('Live', 'no_request_host'), $shopPage('live')],
+            ['left', 'sandbox', leftWords('Sandbox', 'no_request_host'), $shopPage('sandbox')]]],
+    [paymenthoodconnect_disconnect($admin, $paymentHood), $paymentHood->methodsAndKeys(),
+        array_map(function ($line) { return [$line['result'], $line['reason'] ?? null]; }, retirements($logFrom)),
+        warnings(page(['paymenthood_notice' => 'disconnected', 'paymenthood_warnings' => '1']))]);
+connectToB();
+
+ageWarnings();
+$paymentHood = new FakePaymentHood();
+$logFrom = count($GLOBALS['paymenthoodTestLog']);
+request('POST', [], ['paymenthood_action' => 'disconnect', 'token' => $csrf], 'Shop.Example.com:443');
+expectSame('the store reached at its System URL\'s host, written in another case or with its default port, is the store: its events are '
+    . 'ended and its keys retired', [['notice' => 'disconnected'], disconnectCalls([])],
+    [paymenthoodconnect_disconnect($admin, $paymentHood), $paymentHood->methodsAndKeys()]);
+connectToB();
+
 echo "-- a disconnect while the store is connected again\n";
 
 ageWarnings();
@@ -1577,6 +1648,43 @@ foreach ($cases as $case => [$read, $liveCalls, $lines, $warned]) {
 
     connectWith(new FakePaymentHood(), $projectB, 'b');
 }
+
+// Connected to B. A copy of the store with its System URL, reached at another host, connects to A.
+ageWarnings();
+$paymentHood = new FakePaymentHood();
+$pending = startConnect($admin, 'staging.shop.example.com')['pending'];
+expectSame('a connect keeps the host its start came to', 'staging.shop.example.com', $pending['host'] ?? null);
+$paymentHood->connectReply = ['httpCode' => 200, 'body' => connectionAnswer($projectA, 'Shop a', 'a'), 'error' => ''];
+callbackRequest($pending['state'], ['projectId' => $projectA, 'authorizationCode' => $code]);
+$logFrom = count($GLOBALS['paymenthoodTestLog']);
+expectSame('a reconnect started on a copy of the store at another host leaves the store\'s shops\' events and keys, which it reads, and '
+    . 'subscribes its new shops: the connection here is replaced', [['notice' => 'connected', 'warnings' => true], [
+        ['POST', ''], ['GET', 'ph_live_KEY.b'], ['GET', 'ph_sandbox_KEY.b'], ['PUT', 'ph_live_KEY.a'], ['PUT', 'ph_sandbox_KEY.a'],
+    ], ['live' => 'another_host', 'sandbox' => 'another_host'], 'ph_live_KEY.a'],
+    [paymenthoodconnect_callback($admin, $paymentHood), $paymentHood->methodsAndKeys(),
+        array_map(function ($line) { return $line['reason'] ?? null; }, array_column(logLines('connect_key_retirement', $logFrom), null, 'app')),
+        Capsule::setting('LiveAppToken')]);
+$warningPage = page(['paymenthood_notice' => 'connected', 'paymenthood_warnings' => '1']);
+$warningPages .= $warningPage;
+expectSame('and the page says so of each, in one sentence naming both hosts', [
+    ['left', 'live', leftWords('Live', 'another_host', 'staging.shop.example.com', 'replaced'), null],
+    ['left', 'sandbox', leftWords('Sandbox', 'another_host', 'staging.shop.example.com', 'replaced'), null],
+], warnings($warningPage));
+
+// Connected to A. A connect started before this version kept no host: whose site this is is not known.
+ageWarnings();
+$paymentHood = new FakePaymentHood();
+$pending = startConnect($admin)['pending'];
+unset($_SESSION[PaymentHoodConnection::PENDING_SESSION_KEY]['host']);
+$paymentHood->connectReply = ['httpCode' => 200, 'body' => connectionAnswer($projectB, 'Shop b', 'b'), 'error' => ''];
+callbackRequest($pending['state'], ['projectId' => $projectB, 'authorizationCode' => $code]);
+$logFrom = count($GLOBALS['paymenthoodTestLog']);
+expectSame('a reconnect whose start\'s host is not known leaves the old shops\' events and keys', [['notice' => 'connected', 'warnings' => true],
+    [['POST', ''], ['GET', 'ph_live_KEY.a'], ['GET', 'ph_sandbox_KEY.a'], ['PUT', 'ph_live_KEY.b'], ['PUT', 'ph_sandbox_KEY.b']],
+    ['live' => 'no_request_host', 'sandbox' => 'no_request_host']],
+    [paymenthoodconnect_callback($admin, $paymentHood), $paymentHood->methodsAndKeys(),
+        array_map(function ($line) { return $line['reason'] ?? null; }, array_column(logLines('connect_key_retirement', $logFrom), null, 'app'))]);
+$warningPages .= page(['paymenthood_notice' => 'connected', 'paymenthood_warnings' => '1']);
 
 // Connected to B. The same shops again, with new keys, where a copy of the store took the live shop's events.
 ageWarnings();
@@ -1839,8 +1947,8 @@ expectSame('nor an answer\'s type name, nor a transport\'s error: a retirement\'
     array_values(array_filter(['AuthenticationException', 'InvalidOperationException', $unreachable],
         function ($text) use ($log) { return strpos($log, $text) !== false; })));
 $actions = array_count_values(array_column($GLOBALS['paymenthoodTestLog'], 'action'));
-expectSame('the module log does tell what happened: forty-four connects, twenty-three disconnects, and one disconnect that kept a newer connection',
-    [44, 23, 1], [$actions['connect_completed'] ?? 0, $actions['connect_disconnected'] ?? 0, $actions['connect_disconnect_superseded'] ?? 0]);
+expectSame('the module log does tell what happened: forty-nine connects, twenty-six disconnects, and one disconnect that kept a newer connection',
+    [49, 26, 1], [$actions['connect_completed'] ?? 0, $actions['connect_disconnected'] ?? 0, $actions['connect_disconnect_superseded'] ?? 0]);
 expectTrue('and every start and every refusal', ($actions['connect_started'] ?? 0) > 10 && ($actions['connect_refused'] ?? 0) > 10);
 
 // Every reason an action can end with has words for the admin: the ones that were logged above, and the ones
