@@ -360,6 +360,34 @@ namespace WHMCS\Database {
     }
 }
 
+namespace WHMCS {
+
+    /** The visitor's WHMCS session: its values by name, as a check sets them. */
+    class Session
+    {
+        public static function get($key)
+        {
+            return $GLOBALS['paymenthoodTestSession'][$key] ?? null;
+        }
+    }
+}
+
+namespace WHMCS\Language {
+
+    /** WHMCS's installed client-area languages, each with its locale. */
+    class ClientLanguage
+    {
+        public static function getLocales(): array
+        {
+            return [
+                ['locale' => 'en_GB', 'language' => 'english', 'languageCode' => 'en'],
+                ['locale' => 'pt_BR', 'language' => 'portuguese-br', 'languageCode' => 'pt'],
+                ['locale' => 'fa_IR', 'language' => 'farsi', 'languageCode' => 'fa'],
+            ];
+        }
+    }
+}
+
 namespace WHMCS\Config {
 
     /** WHMCS's settings (tblconfiguration), as the hooks read the system URL. */

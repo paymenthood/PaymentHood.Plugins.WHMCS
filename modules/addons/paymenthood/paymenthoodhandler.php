@@ -1217,7 +1217,7 @@ class PaymentHoodHandler
             }
 
             return self::notOfferedPage($invoiceId, $appId, $key, $currency, $useSandbox)
-                ?? self::openCheckout($invoiceId, $appId, $key, (string) $existing['paymentId'], $useSandbox);
+                ?? self::openCheckout($invoiceId, $appId, $key, (string) $existing['paymentId'], $useSandbox, self::payerLanguage($params));
         }
 
         $notOffered = self::notOfferedPage($invoiceId, $appId, $key, $currency, $useSandbox);
@@ -1249,7 +1249,7 @@ class PaymentHoodHandler
             }
 
             return $payment['isOpen']
-                ? self::openCheckout($invoiceId, $appId, $key, $payment['paymentId'], $useSandbox)
+                ? self::openCheckout($invoiceId, $appId, $key, $payment['paymentId'], $useSandbox, self::payerLanguage($params))
                 : self::renderInvoiceUI((string) $invoiceId, $appId, $key, $useSandbox, self::paymentStatus($payment, $invoiceId));
         }
 
@@ -1288,10 +1288,44 @@ class PaymentHoodHandler
     }
 
     /**
-     * Sends the customer to pay the payment: a checkout session's link, made now, as one lasts a day. The invoice is bound
-     * to the payment's app first, so the payment's event acts on it whichever mode an earlier try was made in.
+     * The customer's language as a language tag (pt-BR), which PaymentHood's checkout link takes as `lang` and shows its
+     * page in where it has it: the client area's language as the customer sees it now, else the client's own, else the
+     * store's; null where WHMCS names none it has a locale for. A language is cosmetic: it never stops a payment.
      */
-    private static function openCheckout(int $invoiceId, string $appId, string $key, string $paymentId, bool $useSandbox): string
+    private static function payerLanguage(array $params): ?string
+    {
+        try {
+            $name = (string) (\WHMCS\Session::get('Language') ?? '');
+            if ($name === '') {
+                $name = (string) ($params['clientdetails']['language'] ?? '');
+            }
+            if ($name === '') {
+                $name = (string) (\WHMCS\Config\Setting::getValue('Language') ?? '');
+            }
+            if ($name === '') {
+                return null;
+            }
+
+            foreach (\WHMCS\Language\ClientLanguage::getLocales() as $locale) {
+                if (strcasecmp((string) ($locale['language'] ?? ''), $name) === 0) {
+                    $tag = str_replace('_', '-', (string) ($locale['locale'] ?? ''));
+                    return preg_match('/\A[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*\z/', $tag) === 1 ? $tag : null;
+                }
+            }
+        } catch (\Throwable $e) {
+            self::safeLogModuleCall('handler_language_unknown', [], ['_result' => $e->getMessage()]);
+        }
+
+        return null;
+    }
+
+    /**
+     * Sends the customer to pay the payment: a checkout session's link, made now, as one lasts a day, in the customer's
+     * language. The invoice is bound to the payment's app first, so the payment's event acts on it whichever mode an
+     * earlier try was made in. No look goes with it: WHMCS has none a server can read, and the page follows the device.
+     */
+    private static function openCheckout(int $invoiceId, string $appId, string $key, string $paymentId, bool $useSandbox,
+        ?string $language = null): string
     {
         if (!PaymentHoodInvoice::bindApp($invoiceId, $appId)) {
             return ($useSandbox ? self::renderTemplate('sandbox-notice') : '') . self::renderTemplate('error-general', [
@@ -1313,7 +1347,8 @@ class PaymentHoodHandler
                 '_result' => 'Customer redirected to PaymentHood. Waiting for payment completion or its event.',
             ]);
 
-            return self::redirectPage($url);
+            return self::redirectPage($language === null ? $url
+                : $url . (strpos($url, '?') === false ? '?' : '&') . 'lang=' . rawurlencode($language));
         }
 
         if (PaymentHoodMerchantApi::isAppInactive($reply)) {

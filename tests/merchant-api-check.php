@@ -225,6 +225,28 @@ expectSame('its session is POST .../payments/{paymentId}/checkout-sessions with 
 expectTrue('the session\'s link, the payer\'s secret, is not in the module log',
     strpos((string) json_encode($GLOBALS['paymenthoodTestLog']), 's3cr3t-link') === false);
 
+// The page opens in the customer's language: the client area's now, else the client's own, as its locale's tag.
+$GLOBALS['paymenthoodTestSession'] = ['Language' => 'portuguese-br'];
+$reset([
+    answer(200, ['payments' => [paymentOf('06ABQ3Z1M8K2XRWD', 'created')]]),
+    answer(201, ['sessionId' => 'S3', 'paymentId' => '06ABQ3Z1M8K2XRWD', 'url' => $sessionUrl, 'status' => 'open']),
+]);
+$page = PaymentHoodHandler::handleInvoice($invoiceParams);
+expectTrue('the link takes the client area\'s language as lang', strpos($page, json_encode($sessionUrl . '?lang=pt-BR')) !== false);
+$GLOBALS['paymenthoodTestSession'] = [];
+$reset([
+    answer(200, ['payments' => [paymentOf('06ABQ3Z1M8K2XRWD', 'created')]]),
+    answer(201, ['sessionId' => 'S4', 'paymentId' => '06ABQ3Z1M8K2XRWD', 'url' => $sessionUrl, 'status' => 'open']),
+]);
+$page = PaymentHoodHandler::handleInvoice(['clientdetails' => ['language' => 'farsi'] + $invoiceParams['clientdetails']] + $invoiceParams);
+expectTrue('else the client\'s own', strpos($page, json_encode($sessionUrl . '?lang=fa-IR')) !== false);
+$reset([
+    answer(200, ['payments' => [paymentOf('06ABQ3Z1M8K2XRWD', 'created')]]),
+    answer(201, ['sessionId' => 'S5', 'paymentId' => '06ABQ3Z1M8K2XRWD', 'url' => $sessionUrl, 'status' => 'open']),
+]);
+$page = PaymentHoodHandler::handleInvoice(['clientdetails' => ['language' => 'klingon'] + $invoiceParams['clientdetails']] + $invoiceParams);
+expectTrue('and none where WHMCS has no locale for it', strpos($page, json_encode($sessionUrl)) !== false);
+
 $reset([
     answer(200, ['payments' => [paymentOf('06ABQ3Z1M8K2XRWD', 'created')]]),
     answer(201, ['sessionId' => 'S2', 'paymentId' => '06ABQ3Z1M8K2XRWD', 'url' => $sessionUrl, 'status' => 'open']),
